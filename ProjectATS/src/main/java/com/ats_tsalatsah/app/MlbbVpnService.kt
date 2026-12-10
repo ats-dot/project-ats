@@ -421,6 +421,18 @@ class MlbbVpnService : VpnService() {
     fun getActiveGameSession(): MlbbTcpSession? =
         sessions.values.firstOrNull { it.gamePortOnly && it.isEstablished() }
 
+    /**
+     * Cari sesi established yang serverIp-nya masuk ke subnet tertentu.
+     * @param subnet network address sebagai Int (misal 0x9E8CAA00 = 158.140.170.0)
+     * @param prefixLen panjang prefix CIDR (misal 24 → mask 0xFFFFFF00)
+     */
+    fun findSessionByServerSubnet(subnet: Int, prefixLen: Int): MlbbTcpSession? {
+        val mask = if (prefixLen <= 0) 0 else (-1 shl (32 - prefixLen))
+        return sessions.values.firstOrNull {
+            it.isEstablished() && (it.serverIp and mask) == (subnet and mask)
+        }
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────

@@ -54,5 +54,5 @@ dependencies {
     // OCR offline (model ikut di dalam APK)
     implementation("com.google.mlkit:text-recognition:16.0.1")
     // Zstd decompression untuk InjectionEngine (S→C compressed bundles)
-    implementation("com.github.luben:zstd-jni:1.5.6-4@aar")
+    implementation("com.github.luben:zstd-jni:1.5.6-4")
 }
