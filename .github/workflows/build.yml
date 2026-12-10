@@ -12,7 +12,9 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Ekstrak zip proyek
-        run: unzip -o ProjectATS-a11y-ocr.zip
+        run: |
+          unzip -o ProjectATS-a11y-ocr.zip
+          git checkout -- .
 
       - uses: actions/setup-java@v4
         with:
