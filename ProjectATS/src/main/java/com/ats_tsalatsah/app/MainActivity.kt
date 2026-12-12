@@ -1925,9 +1925,17 @@ class MainActivity : Activity() {
                     // Catat status sesi setelah jeda
                     val ip = VpnInjectorManager.capturedServerIp()
                     val token = VpnInjectorManager.capturedToken()
-                    if (ip != null) AppLog.add("[Net] Server: $ip")
+                    if (ip != null) AppLog.add("[Net] Server MLBB: $ip")
                     if (token != null) AppLog.add("[Net] Token: ${token.size} bytes")
-                    if (ip == null && token == null) AppLog.add("[Net] Belum ada koneksi game terdeteksi")
+
+                    // Deteksi koneksi server (semua port, bukan cuma MLBB)
+                    val serverConns = VpnInjectorManager.serverConnections()
+                    if (serverConns.isNotEmpty()) {
+                        AppLog.add("[Net] ${serverConns.size} koneksi server terdeteksi:")
+                        serverConns.forEach { AppLog.add("[Net]   $it") }
+                    } else if (ip == null) {
+                        AppLog.add("[Net] Belum ada koneksi server terdeteksi")
+                    }
                 }
 
                 AppLog.add("[Net] Selesai — $vpnTestDone putaran dicatat")

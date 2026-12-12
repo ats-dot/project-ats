@@ -254,7 +254,25 @@ object VpnInjectorManager {
         return true
     }
 
-    // ─── Token capture accessors ──────────────────────────────────────────
+    // ─── Connection & token accessors ──────────────────────────────────────
+
+    /** All unique connections seen by VPN (e.g. "TCP→1.2.3.4:30220") */
+    fun seenConnections(): Set<String> =
+        MlbbVpnService.instance?.getSeenConnections() ?: emptySet()
+
+    /** Non-DNS, non-standard-HTTPS server connections (game/app servers) */
+    fun serverConnections(): List<String> {
+        val dns = setOf("8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1")
+        return seenConnections()
+            .filter { it.startsWith("TCP→") || it.startsWith("UDP→") }
+            .filter { conn ->
+                val parts = conn.substringAfter("→").split(":")
+                val ip = parts.getOrNull(0) ?: return@filter false
+                val port = parts.getOrNull(1)?.toIntOrNull() ?: return@filter false
+                // Filter out DNS (53, 853) and DNS-over-HTTPS to known resolvers
+                !(port == 53 || port == 853 || (port == 443 && ip in dns))
+            }
+    }
 
     fun capturedToken(): ByteArray? = MlbbVpnService.capturedSessionToken
     fun capturedServerIp(): String? = MlbbVpnService.capturedServerIp

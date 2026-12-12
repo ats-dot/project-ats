@@ -52,6 +52,9 @@ class MlbbVpnService : VpnService() {
 
         const val GAME_PORT = 10003
         const val BBC_PORT  = 30190
+        // ADV (Advance Server) ports
+        const val ADV_GAME_PORT = 30220
+        const val ADV_LOGIN_PORT = 30021
 
         const val MLBB_PKG = "com.mobile.legends"
         const val EXTRA_TARGET_PKG = "target_pkg"
@@ -380,7 +383,8 @@ class MlbbVpnService : VpnService() {
             val mlbbPort = srcPort
             val srvIp    = dstIp(buf)
             val srvPort  = dstPort
-            val isGame   = (dstPort == GAME_PORT || dstPort == BBC_PORT)
+            val isGame   = (dstPort == GAME_PORT || dstPort == BBC_PORT ||
+                             dstPort == ADV_GAME_PORT || dstPort == ADV_LOGIN_PORT)
 
             // Log koneksi unik
             val connKey = "TCP→$dstIpStr:$dstPort"
@@ -661,6 +665,9 @@ class MlbbVpnService : VpnService() {
     }
 
     fun isRunning() = running.get()
+
+    /** Snapshot of all unique connections seen so far */
+    fun getSeenConnections(): Set<String> = HashSet(seenConnections)
 
     fun getActiveGameSession(): MlbbTcpSession? =
         sessions.values.firstOrNull { it.gamePortOnly && it.isEstablished() }
