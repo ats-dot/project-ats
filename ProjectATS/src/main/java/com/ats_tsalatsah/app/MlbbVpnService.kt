@@ -19,6 +19,8 @@ import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -45,6 +47,8 @@ class MlbbVpnService : VpnService() {
 
         const val TUN_ADDRESS = "10.1.0.2"
         const val TUN_PREFIX  = 32
+        const val TUN6_ADDRESS = "fd00::1"
+        const val TUN6_PREFIX  = 128
 
         const val GAME_PORT = 10003
         const val BBC_PORT  = 30190
@@ -80,6 +84,9 @@ class MlbbVpnService : VpnService() {
 
     // Unique connections tracked for summary
     private val seenConnections = ConcurrentHashMap.newKeySet<String>()
+
+    // Bidirectional UDP sessions — key: "srcPort:dstIp:dstPort"
+    private val udpSessions = ConcurrentHashMap<String, UdpRelay>()
 
     private lateinit var cm: ConnectivityManager
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -146,18 +153,20 @@ class MlbbVpnService : VpnService() {
         val builder = Builder()
             .setSession("MLBB Interceptor")
             .addAddress(TUN_ADDRESS, TUN_PREFIX)
+            .addAddress(TUN6_ADDRESS, TUN6_PREFIX)   // IPv6 TUN address
             .setMtu(1500)
             .addDnsServer("8.8.8.8")
 
         // ── Routing: tangkap SEMUA traffic dari app target ──
         val tPkg = targetPkg
         if (tPkg != null) {
-            // Route SEMUA IPv4 — hanya dari app target
-            builder.addRoute("0.0.0.0", 0)
+            // Route SEMUA IPv4 + IPv6 — hanya dari app target
+            builder.addRoute("0.0.0.0", 0)   // All IPv4
+            builder.addRoute("::", 0)          // All IPv6 → TUN (drop, force IPv4 fallback)
             try { builder.addAllowedApplication(tPkg) } catch (e: Exception) {
                 AppLog.add("[VPN] addAllowedApplication($tPkg) gagal: $e")
             }
-            AppLog.add("[VPN] Mode: SEMUA traffic dari $tPkg → TUN")
+            AppLog.add("[VPN] Mode: SEMUA traffic (v4+v6) dari $tPkg → TUN")
         } else {
             // Fallback: Moonton subnet saja, semua app kecuali diri sendiri
             val gameRoutes = listOf(
@@ -214,7 +223,8 @@ class MlbbVpnService : VpnService() {
                     val sesi  = sessions.size
                     val game  = sessions.values.count { it.gamePortOnly }
                     val conns = seenConnections.size
-                    AppLog.add("[VPN] TUN rx: $total pkt ($tcp TCP, $udp UDP), $sesi sesi ($game game), $conns koneksi unik")
+                    val udpR  = udpSessions.size
+                    AppLog.add("[VPN] TUN rx: $total pkt ($tcp TCP, $udp UDP), $sesi TCP sesi ($game game), $udpR UDP relay, $conns koneksi unik")
                 }
             }
             Log.i(TAG, "VPN established, TUN up (target=$targetPkg)")
@@ -240,9 +250,11 @@ class MlbbVpnService : VpnService() {
             seenConnections.forEach { AppLog.add("[VPN]   $it") }
             AppLog.add("[VPN] ─── ${seenConnections.size} koneksi unik ───")
         }
-        AppLog.add("[VPN] Berhenti — ${sessions.size} sesi, ${tunRxTotal.get()} pkt (${tunRxTcp.get()} TCP, ${tunRxUdp.get()} UDP)")
+        AppLog.add("[VPN] Berhenti — ${sessions.size} TCP sesi, ${udpSessions.size} UDP relay, ${tunRxTotal.get()} pkt (${tunRxTcp.get()} TCP, ${tunRxUdp.get()} UDP)")
         sessions.values.forEach { it.close() }
         sessions.clear()
+        udpSessions.values.forEach { it.close() }
+        udpSessions.clear()
         seenConnections.clear()
         tunRxTotal.set(0); tunRxTcp.set(0); tunRxUdp.set(0)
         firstPktLogged.set(false)
@@ -402,12 +414,11 @@ class MlbbVpnService : VpnService() {
         }
     }
 
-    // ── UDP handler — log + forward semua ──
+    // ── UDP handler — bidirectional relay ──
     private fun handleUdpPacket(buf: ByteArray, len: Int, ihl: Int, srcIpStr: String, dstIpStr: String) {
         if (len < ihl + 8) return
         val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
         val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
-        val udpLen  = ((buf[ihl + 4].toInt() and 0xFF) shl 8) or (buf[ihl + 5].toInt() and 0xFF)
         val payloadOff = ihl + 8
         val payloadLen = len - payloadOff
 
@@ -423,23 +434,133 @@ class MlbbVpnService : VpnService() {
             return
         }
 
-        // Forward semua UDP via protected socket
+        // Forward via bidirectional relay (keeps socket open for responses)
         if (payloadLen > 0) {
-            try {
-                val payload = buf.copyOfRange(payloadOff, payloadOff + payloadLen)
-                val sock = DatagramSocket()
-                protect(sock)
-                val addr = InetAddress.getByName(dstIpStr)
-                val pkt = DatagramPacket(payload, payload.size, addr, dstPort)
-                sock.send(pkt)
-                sock.close()
-            } catch (e: Exception) {
-                val errKey = "UDP_ERR→$dstIpStr:$dstPort"
-                if (seenConnections.add(errKey)) {
-                    AppLog.add("[VPN] UDP forward error $dstIpStr:$dstPort: ${e.javaClass.simpleName}")
+            val payload = buf.copyOfRange(payloadOff, payloadOff + payloadLen)
+            val relayKey = "$srcPort:$dstIpStr:$dstPort"
+            val relay = udpSessions.getOrPut(relayKey) {
+                try {
+                    UdpRelay(srcPort, dstIpStr, dstPort).also {
+                        AppLog.add("[VPN] UDP relay baru: :$srcPort → $dstIpStr:$dstPort")
+                    }
+                } catch (e: Exception) {
+                    val errKey = "UDP_ERR→$dstIpStr:$dstPort"
+                    if (seenConnections.add(errKey)) {
+                        AppLog.add("[VPN] UDP relay gagal $dstIpStr:$dstPort: ${e.javaClass.simpleName}")
+                    }
+                    return
+                }
+            }
+            relay.send(payload)
+        }
+    }
+
+    // ── Bidirectional UDP relay ──
+    private inner class UdpRelay(
+        val appSrcPort: Int,
+        val dstIp: String,
+        val dstPort: Int
+    ) {
+        val socket = DatagramSocket().also { protect(it); it.soTimeout = 15_000 }
+        private val alive = AtomicBoolean(true)
+        @Volatile var lastUsed = System.currentTimeMillis()
+        private val dstAddr = InetAddress.getByName(dstIp)
+
+        init {
+            // Receiver thread: read responses → craft IP+UDP → write to TUN
+            thread(name = "udp-rx-$appSrcPort-$dstPort", isDaemon = true) {
+                val rxBuf = ByteArray(4096)
+                while (alive.get() && running.get()) {
+                    try {
+                        val pkt = DatagramPacket(rxBuf, rxBuf.size)
+                        socket.receive(pkt)
+                        // Craft response: from dstIp:dstPort → TUN_ADDRESS:appSrcPort
+                        val resp = craftUdpPacket(dstIp, dstPort, TUN_ADDRESS, appSrcPort,
+                            rxBuf, pkt.length)
+                        writeToTun(resp)
+                        lastUsed = System.currentTimeMillis()
+                    } catch (_: SocketTimeoutException) {
+                        if (System.currentTimeMillis() - lastUsed > 30_000) {
+                            close(); break
+                        }
+                    } catch (e: Exception) {
+                        if (alive.get() && running.get()) {
+                            AppLog.add("[VPN] UDP rx error :$appSrcPort←$dstIp:$dstPort: ${e.javaClass.simpleName}")
+                        }
+                        close(); break
+                    }
                 }
             }
         }
+
+        fun send(payload: ByteArray) {
+            lastUsed = System.currentTimeMillis()
+            try {
+                socket.send(DatagramPacket(payload, payload.size, dstAddr, dstPort))
+            } catch (e: Exception) {
+                if (alive.get()) {
+                    AppLog.add("[VPN] UDP tx error →$dstIp:$dstPort: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+
+        fun close() {
+            if (!alive.getAndSet(false)) return
+            try { socket.close() } catch (_: Exception) {}
+            udpSessions.remove("$appSrcPort:$dstIp:$dstPort")
+        }
+    }
+
+    /** Build a raw IPv4+UDP packet to inject into TUN */
+    private fun craftUdpPacket(
+        srcIp: String, srcPort: Int,
+        dstIp: String, dstPort: Int,
+        payload: ByteArray, payloadLen: Int
+    ): ByteArray {
+        val udpLen = 8 + payloadLen
+        val totalLen = 20 + udpLen
+        val pkt = ByteArray(totalLen)
+
+        // ── IPv4 header (20 bytes) ──
+        pkt[0] = 0x45.toByte()   // ver=4, IHL=5
+        // pkt[1] = 0             // DSCP/ECN
+        pkt[2] = ((totalLen shr 8) and 0xFF).toByte()
+        pkt[3] = (totalLen and 0xFF).toByte()
+        // pkt[4..5] = 0          // ID
+        pkt[6] = 0x40.toByte()   // Don't Fragment
+        // pkt[7] = 0
+        pkt[8] = 64              // TTL
+        pkt[9] = 17              // Proto: UDP
+
+        // Source IP
+        val sp = srcIp.split(".")
+        for (i in 0..3) pkt[12 + i] = (sp[i].toInt() and 0xFF).toByte()
+        // Dest IP
+        val dp = dstIp.split(".")
+        for (i in 0..3) pkt[16 + i] = (dp[i].toInt() and 0xFF).toByte()
+
+        // IP header checksum
+        var sum = 0
+        for (i in 0 until 20 step 2) {
+            sum += ((pkt[i].toInt() and 0xFF) shl 8) or (pkt[i + 1].toInt() and 0xFF)
+        }
+        while (sum > 0xFFFF) sum = (sum and 0xFFFF) + (sum shr 16)
+        val chk = sum.inv() and 0xFFFF
+        pkt[10] = ((chk shr 8) and 0xFF).toByte()
+        pkt[11] = (chk and 0xFF).toByte()
+
+        // ── UDP header (8 bytes) ──
+        pkt[20] = ((srcPort shr 8) and 0xFF).toByte()
+        pkt[21] = (srcPort and 0xFF).toByte()
+        pkt[22] = ((dstPort shr 8) and 0xFF).toByte()
+        pkt[23] = (dstPort and 0xFF).toByte()
+        pkt[24] = ((udpLen shr 8) and 0xFF).toByte()
+        pkt[25] = (udpLen and 0xFF).toByte()
+        // pkt[26..27] = 0        // UDP checksum optional for IPv4
+
+        // ── Payload ──
+        System.arraycopy(payload, 0, pkt, 28, payloadLen)
+        return pkt
     }
 
     // ─────────────────────────────────────────────────────────────────────
