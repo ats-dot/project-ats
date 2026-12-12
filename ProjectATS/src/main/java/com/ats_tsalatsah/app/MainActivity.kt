@@ -1843,10 +1843,39 @@ class MainActivity : Activity() {
         if (::memRemote.isInitialized) memRemote.setRun(true, 0, count)
         AppLog.clear()
         AppLog.add("[Net] Tes jaringan dimulai — $count putaran, jeda ${d1}ms")
-        VpnInjectorManager.startVpn(this)
+
+        // Buka MLBB DULUAN sebelum VPN — biar koneksi awal lewat jaringan normal
+        val mlbbIntent = packageManager.getLaunchIntentForPackage("com.mobile.legends")
+        if (mlbbIntent != null) {
+            mlbbIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(mlbbIntent)
+            AppLog.add("[Net] MLBB diluncurkan — tunggu loading selesai")
+        } else {
+            AppLog.add("[Net] MLBB tidak terinstall")
+            vpnTestRunning = false
+            if (::memRemote.isInitialized) memRemote.setRun(false, 0, 0)
+            return
+        }
 
         Thread {
             try {
+                // Tunggu MLBB load & establish koneksi awal (15 detik)
+                AppLog.add("[Net] Menunggu MLBB loading (15 detik)...")
+                var loadWait = 0
+                while (loadWait < 15000 && vpnTestRunning) {
+                    Thread.sleep(500)
+                    loadWait += 500
+                }
+                if (!vpnTestRunning) {
+                    AppLog.add("[Net] Dibatalkan saat menunggu MLBB")
+                    finishVpnTest()
+                    return@Thread
+                }
+
+                // Sekarang nyalakan VPN — MLBB sudah connect normal
+                AppLog.add("[Net] Memulai VPN interceptor...")
+                main.post { VpnInjectorManager.startVpn(this@MainActivity) }
+
                 // Tunggu VPN siap (max 8 detik)
                 var waited = 0
                 while (!VpnInjectorManager.isRunning() && waited < 8000) {
@@ -1859,16 +1888,7 @@ class MainActivity : Activity() {
                     return@Thread
                 }
                 AppLog.add("[Net] VPN aktif — mulai pencatatan")
-
-                // Buka MLBB otomatis
-                val mlbbIntent = packageManager.getLaunchIntentForPackage("com.mobile.legends")
-                if (mlbbIntent != null) {
-                    mlbbIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(mlbbIntent)
-                    AppLog.add("[Net] MLBB diluncurkan")
-                } else {
-                    AppLog.add("[Net] MLBB tidak terinstall")
-                }
+                AppLog.add("[Net] Lakukan Ganti Server di MLBB agar koneksi baru tertangkap")
 
                 // Jalankan putaran sesuai count
                 for (i in 1..vpnTestTotal) {
