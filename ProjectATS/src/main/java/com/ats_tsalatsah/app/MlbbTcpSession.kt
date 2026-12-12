@@ -58,6 +58,7 @@ class MlbbTcpSession(
     @Volatile private var serverIn: InputStream? = null
 
     @Volatile private var closed = false
+    @Volatile private var connecting = false
 
     // ─── Pending data buffer (data yang masuk sebelum server siap) ────────
     private val pendingLock = Any()
@@ -156,8 +157,22 @@ class MlbbTcpSession(
     // ─────────────────────────────────────────────────────────────────────
 
     private fun handleSyn(pkt: ByteArray) {
+        if (connecting) return          // SYN retransmit — abaikan
+        connecting = true
         val clientIsn = IpTcpPacket.tcpSeq(pkt)
         mlbbNextSeq = (clientIsn + 1) and 0xFFFFFFFFL
+
+        // SYN-ACK langsung ke app — jangan tunggu server connect
+        val synAck = IpTcpPacket.craft(
+            srcIp = serverIp, srcPort = serverPort,
+            dstIp = mlbbIp,   dstPort = mlbbPort,
+            seq = ourSeq, ack = mlbbNextSeq,
+            flags = 0x12,   // SYN+ACK
+            mssOpt = true
+        )
+        ourSeq = (ourSeq + 1) and 0xFFFFFFFFL
+        writeToTun(synAck)
+
         thread(name = "mlbb-connect-$mlbbPort", isDaemon = true) { connectToServer() }
     }
 
@@ -171,6 +186,9 @@ class MlbbTcpSession(
                     serverPort
                 ), 8_000
             )
+            sock.tcpNoDelay = true        // Matikan Nagle — game butuh low latency
+            sock.sendBufferSize = 32768   // Buffer kecil = kurang queueing
+            sock.receiveBufferSize = 32768
             serverSocket = sock
             val out = sock.getOutputStream()
             serverIn  = sock.getInputStream()
@@ -179,17 +197,7 @@ class MlbbTcpSession(
             // Flush data yang ter-buffer selama connect
             flushPending(out)
 
-            // Send SYN-ACK to MLBB
-            val synAck = IpTcpPacket.craft(
-                srcIp = serverIp, srcPort = serverPort,
-                dstIp = mlbbIp,   dstPort = mlbbPort,
-                seq = ourSeq, ack = mlbbNextSeq,
-                flags = 0x12,   // SYN+ACK
-                mssOpt = true
-            )
-            ourSeq = (ourSeq + 1) and 0xFFFFFFFFL
-            writeToTun(synAck)
-            Log.d(TAG, "SYN-ACK sent port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)}")
+            Log.d(TAG, "Connected port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)} noDelay=true")
 
             thread(name = "mlbb-srvread-$mlbbPort", isDaemon = true) { serverReadLoop() }
 
@@ -319,7 +327,7 @@ class MlbbTcpSession(
                         AppLog.add("[VPN] ⚠️ processServerPacket err port=$mlbbPort (loop lanjut): ${e.message}")
                     }
                 }
-                scanFor924E(data)
+                if (gamePortOnly) scanFor924E(data)   // Skip scanning buat passthrough
             }
         } catch (e: Exception) {
             if (!closed) {
