@@ -2067,6 +2067,10 @@ class MainActivity : Activity() {
         main.post {
             updateVpnProgress()
             showMemReport(report)
+            // Balik ke Project ATS
+            val back = Intent(this@MainActivity, MainActivity::class.java)
+            back.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            startActivity(back)
         }
     }
 
