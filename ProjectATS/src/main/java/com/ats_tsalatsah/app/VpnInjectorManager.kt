@@ -32,13 +32,14 @@ object VpnInjectorManager {
     fun prepareVpn(context: Context): Intent? =
         VpnService.prepare(context)
 
-    fun startVpn(context: Context) {
+    fun startVpn(context: Context, targetPkg: String? = null) {
         val intent = Intent(context, MlbbVpnService::class.java).apply {
             action = MlbbVpnService.ACTION_START
+            if (targetPkg != null) putExtra(MlbbVpnService.EXTRA_TARGET_PKG, targetPkg)
         }
         context.startForegroundService(intent)
-        Log.i(TAG, "startVpn requested")
-        AppLog.add("[VPN] Service dimulai — tunggu notif TUN aktif di log")
+        Log.i(TAG, "startVpn requested (target=$targetPkg)")
+        AppLog.add("[VPN] Service dimulai${if (targetPkg != null) " — target: $targetPkg" else ""}")
     }
 
     fun stopVpn(context: Context) {

@@ -50,6 +50,7 @@ class MlbbVpnService : VpnService() {
         const val BBC_PORT  = 30190
 
         const val MLBB_PKG = "com.mobile.legends"
+        const val EXTRA_TARGET_PKG = "target_pkg"
 
         @Volatile var instance: MlbbVpnService? = null
 
@@ -71,7 +72,14 @@ class MlbbVpnService : VpnService() {
     // Diagnostic counters
     private val tunRxTotal     = AtomicLong(0)
     private val tunRxTcp       = AtomicLong(0)
+    private val tunRxUdp       = AtomicLong(0)
     private val firstPktLogged = AtomicBoolean(false)
+
+    // Target app filtering
+    private var targetPkg: String? = null
+
+    // Unique connections tracked for summary
+    private val seenConnections = ConcurrentHashMap.newKeySet<String>()
 
     private lateinit var cm: ConnectivityManager
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -90,7 +98,10 @@ class MlbbVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> { stopVpn(); return START_NOT_STICKY }
-            else        -> startVpn()
+            else -> {
+                targetPkg = intent?.getStringExtra(EXTRA_TARGET_PKG)
+                startVpn()
+            }
         }
         return START_STICKY
     }
@@ -138,23 +149,34 @@ class MlbbVpnService : VpnService() {
             .setMtu(1500)
             .addDnsServer("8.8.8.8")
 
-        // ── Specific-route: hanya IP Moonton/game server yang masuk TUN ──
-        val gameRoutes = listOf(
-            "148.153.0.0"   to 16,   // Moonton primary
-            "164.52.0.0"    to 16,   // Moonton secondary
-            "103.62.54.0"   to 24,   // Tencent Jakarta MLBB
-            "216.133.157.0" to 24,   // Zenlayer Jakarta MLBB
-            "156.59.161.0"  to 24,   // Zenlayer Jakarta MLBB
-            "103.157.33.0"  to 24,   // Jakarta MLBB
-            "115.84.125.0"  to 24,   // Moonton CDN
-            "157.185.147.0" to 24,   // Moonton
-            "158.140.170.0" to 24,   // BBC gift server
-        )
-        gameRoutes.forEach { (ip, prefix) ->
-            try { builder.addRoute(ip, prefix) } catch (_: Exception) {}
+        // ── Routing: tangkap SEMUA traffic dari app target ──
+        val tPkg = targetPkg
+        if (tPkg != null) {
+            // Route SEMUA IPv4 — hanya dari app target
+            builder.addRoute("0.0.0.0", 0)
+            try { builder.addAllowedApplication(tPkg) } catch (e: Exception) {
+                AppLog.add("[VPN] addAllowedApplication($tPkg) gagal: $e")
+            }
+            AppLog.add("[VPN] Mode: SEMUA traffic dari $tPkg → TUN")
+        } else {
+            // Fallback: Moonton subnet saja, semua app kecuali diri sendiri
+            val gameRoutes = listOf(
+                "148.153.0.0"   to 16,   // Moonton primary
+                "164.52.0.0"    to 16,   // Moonton secondary
+                "103.62.54.0"   to 24,   // Tencent Jakarta MLBB
+                "216.133.157.0" to 24,   // Zenlayer Jakarta MLBB
+                "156.59.161.0"  to 24,   // Zenlayer Jakarta MLBB
+                "103.157.33.0"  to 24,   // Jakarta MLBB
+                "115.84.125.0"  to 24,   // Moonton CDN
+                "157.185.147.0" to 24,   // Moonton
+                "158.140.170.0" to 24,   // BBC gift server
+            )
+            gameRoutes.forEach { (ip, prefix) ->
+                try { builder.addRoute(ip, prefix) } catch (_: Exception) {}
+            }
+            try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
+            AppLog.add("[VPN] Mode: ${gameRoutes.size} Moonton subnet → TUN (semua app)")
         }
-        try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
-        AppLog.add("[VPN] Filter: ${gameRoutes.size} Moonton subnet → TUN")
 
         try {
             val fd = builder.establish() ?: run {
@@ -188,13 +210,16 @@ class MlbbVpnService : VpnService() {
                     if (!running.get()) break
                     val total = tunRxTotal.get()
                     val tcp   = tunRxTcp.get()
+                    val udp   = tunRxUdp.get()
                     val sesi  = sessions.size
                     val game  = sessions.values.count { it.gamePortOnly }
-                    AppLog.add("[VPN] TUN rx: $total pkt total, $tcp TCP, $sesi sesi ($game game)")
+                    val conns = seenConnections.size
+                    AppLog.add("[VPN] TUN rx: $total pkt ($tcp TCP, $udp UDP), $sesi sesi ($game game), $conns koneksi unik")
                 }
             }
-            Log.i(TAG, "VPN established, TUN up")
-            AppLog.add("[VPN] TUN aktif — BUKA MLBB lalu Ganti Server.")
+            Log.i(TAG, "VPN established, TUN up (target=$targetPkg)")
+            val tgtMsg = if (targetPkg != null) "target: $targetPkg" else "semua app (Moonton subnet)"
+            AppLog.add("[VPN] TUN aktif — $tgtMsg")
         } catch (e: Exception) {
             Log.e(TAG, "VPN start failed: $e")
             AppLog.add("[VPN] Gagal start: $e")
@@ -209,9 +234,18 @@ class MlbbVpnService : VpnService() {
             try { cm.unregisterNetworkCallback(cb) } catch (_: Exception) {}
             netCallback = null
         }
-        AppLog.add("[VPN] Berhenti — ${sessions.size} sesi ditutup")
+        // Summary koneksi
+        if (seenConnections.isNotEmpty()) {
+            AppLog.add("[VPN] ─── Ringkasan koneksi ───")
+            seenConnections.forEach { AppLog.add("[VPN]   $it") }
+            AppLog.add("[VPN] ─── ${seenConnections.size} koneksi unik ───")
+        }
+        AppLog.add("[VPN] Berhenti — ${sessions.size} sesi, ${tunRxTotal.get()} pkt (${tunRxTcp.get()} TCP, ${tunRxUdp.get()} UDP)")
         sessions.values.forEach { it.close() }
         sessions.clear()
+        seenConnections.clear()
+        tunRxTotal.set(0); tunRxTcp.set(0); tunRxUdp.set(0)
+        firstPktLogged.set(false)
         try { tunFd?.close() } catch (_: Exception) {}
         tunFd = null
         tunOut = null
@@ -266,25 +300,68 @@ class MlbbVpnService : VpnService() {
     }
 
     private fun handleTunPacket(buf: ByteArray, len: Int) {
+        if (len < 1) return
+
+        val version = (buf[0].toInt() and 0xF0) ushr 4
+
+        // ── Log paket pertama dengan detail ──
         if (firstPktLogged.compareAndSet(false, true)) {
-            val proto = if (buf.size > 9) (buf[9].toInt() and 0xFF) else -1
-            AppLog.add("[VPN] 🎯 Paket PERTAMA masuk TUN! proto=$proto len=$len")
+            val hexDump = buf.take(40.coerceAtMost(len)).joinToString("") { "%02x".format(it) }
+            AppLog.add("[VPN] 🎯 Paket PERTAMA: ver=$version len=$len hex=$hexDump")
         }
 
-        with(IpTcpPacket) {
-            if (!isTcp(buf)) {
-                val proto = if (buf.size > 9) (buf[9].toInt() and 0xFF) else -1
-                // ── UDP interceptor untuk BBC Gift (port 30190) ──
-                if (proto == 17 && buf.size >= 28) {
-                    val udpDstPort = ((buf[22].toInt() and 0xFF) shl 8) or (buf[23].toInt() and 0xFF)
-                    if (udpDstPort == BBC_PORT) {
-                        handleUdpBbcGift(buf, len)
+        // ── IPv6: log tapi tidak proses ──
+        if (version == 6) {
+            if (len >= 8) {
+                val nextHdr = buf[6].toInt() and 0xFF
+                val protoName = when (nextHdr) { 6 -> "TCP"; 17 -> "UDP"; 58 -> "ICMPv6"; else -> "proto=$nextHdr" }
+                // Dst IPv6 di byte 24-39
+                if (len >= 40) {
+                    val dst = (24..39).joinToString(":") { i -> "%02x".format(buf[i].toInt() and 0xFF) }
+                    val connKey = "v6:$protoName→$dst"
+                    if (seenConnections.add(connKey)) {
+                        AppLog.add("[VPN] IPv6 $protoName → $dst (tidak diproses)")
                     }
                 }
-                return
             }
-            tunRxTcp.incrementAndGet()
+            return
+        }
 
+        // ── Bukan IPv4: skip ──
+        if (version != 4 || len < 20) return
+
+        val proto = buf[9].toInt() and 0xFF
+        val ihl = (buf[0].toInt() and 0x0F) * 4
+        val dstIpStr = "${buf[16].toInt() and 0xFF}.${buf[17].toInt() and 0xFF}.${buf[18].toInt() and 0xFF}.${buf[19].toInt() and 0xFF}"
+        val srcIpStr = "${buf[12].toInt() and 0xFF}.${buf[13].toInt() and 0xFF}.${buf[14].toInt() and 0xFF}.${buf[15].toInt() and 0xFF}"
+
+        when (proto) {
+            6 -> { // ── TCP ──
+                tunRxTcp.incrementAndGet()
+                handleTcpPacket(buf, len, ihl, srcIpStr, dstIpStr)
+            }
+            17 -> { // ── UDP ──
+                tunRxUdp.incrementAndGet()
+                handleUdpPacket(buf, len, ihl, srcIpStr, dstIpStr)
+            }
+            1 -> { // ICMP
+                val connKey = "ICMP→$dstIpStr"
+                if (seenConnections.add(connKey)) {
+                    AppLog.add("[VPN] ICMP → $dstIpStr len=$len")
+                }
+            }
+            else -> {
+                val connKey = "P$proto→$dstIpStr"
+                if (seenConnections.add(connKey)) {
+                    AppLog.add("[VPN] Proto=$proto → $dstIpStr len=$len")
+                }
+            }
+        }
+    }
+
+    // ── TCP handler — existing session-based proxy ──
+    private fun handleTcpPacket(buf: ByteArray, len: Int, ihl: Int, srcIpStr: String, dstIpStr: String) {
+        with(IpTcpPacket) {
             val dstPort  = dstPort(buf)
             val srcPort  = srcPort(buf)
             val mlbbIp   = srcIp(buf)
@@ -292,6 +369,12 @@ class MlbbVpnService : VpnService() {
             val srvIp    = dstIp(buf)
             val srvPort  = dstPort
             val isGame   = (dstPort == GAME_PORT || dstPort == BBC_PORT)
+
+            // Log koneksi unik
+            val connKey = "TCP→$dstIpStr:$dstPort"
+            if (seenConnections.add(connKey)) {
+                AppLog.add("[VPN] 🔗 TCP $srcIpStr:$srcPort → $dstIpStr:$dstPort${if (isGame) " 🎮" else ""}")
+            }
 
             val key = sessionKey(mlbbIp, mlbbPort, srvIp)
 
@@ -316,6 +399,46 @@ class MlbbVpnService : VpnService() {
             }
 
             session.onPacket(buf, len)
+        }
+    }
+
+    // ── UDP handler — log + forward semua ──
+    private fun handleUdpPacket(buf: ByteArray, len: Int, ihl: Int, srcIpStr: String, dstIpStr: String) {
+        if (len < ihl + 8) return
+        val srcPort = ((buf[ihl].toInt() and 0xFF) shl 8) or (buf[ihl + 1].toInt() and 0xFF)
+        val dstPort = ((buf[ihl + 2].toInt() and 0xFF) shl 8) or (buf[ihl + 3].toInt() and 0xFF)
+        val udpLen  = ((buf[ihl + 4].toInt() and 0xFF) shl 8) or (buf[ihl + 5].toInt() and 0xFF)
+        val payloadOff = ihl + 8
+        val payloadLen = len - payloadOff
+
+        // Log koneksi unik
+        val connKey = "UDP→$dstIpStr:$dstPort"
+        if (seenConnections.add(connKey)) {
+            AppLog.add("[VPN] 📡 UDP $srcIpStr:$srcPort → $dstIpStr:$dstPort paylen=$payloadLen")
+        }
+
+        // BBC Gift special handling
+        if (dstPort == BBC_PORT) {
+            handleUdpBbcGift(buf, len)
+            return
+        }
+
+        // Forward semua UDP via protected socket
+        if (payloadLen > 0) {
+            try {
+                val payload = buf.copyOfRange(payloadOff, payloadOff + payloadLen)
+                val sock = DatagramSocket()
+                protect(sock)
+                val addr = InetAddress.getByName(dstIpStr)
+                val pkt = DatagramPacket(payload, payload.size, addr, dstPort)
+                sock.send(pkt)
+                sock.close()
+            } catch (e: Exception) {
+                val errKey = "UDP_ERR→$dstIpStr:$dstPort"
+                if (seenConnections.add(errKey)) {
+                    AppLog.add("[VPN] UDP forward error $dstIpStr:$dstPort: ${e.javaClass.simpleName}")
+                }
+            }
         }
     }
 

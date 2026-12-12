@@ -75,6 +75,7 @@ class MainActivity : Activity() {
     private val RC_VPN_CABANG = 9902
     @Volatile private var vpnTestRunning = false
     private var pendingCabangStart = false
+    private var pendingCabangPkg: String? = null
     @Volatile private var vpnTestDone = 0
     @Volatile private var vpnTestTotal = 0
 
@@ -1840,9 +1841,11 @@ class MainActivity : Activity() {
         } else if (requestCode == RC_VPN_CABANG) {
             pendingCabangStart = false
             if (resultCode == RESULT_OK) {
-                VpnInjectorManager.startVpn(this)
+                VpnInjectorManager.startVpn(this, pendingCabangPkg)
+                pendingCabangPkg = null
                 doStart()
             } else {
+                pendingCabangPkg = null
                 toast("Izin VPN ditolak")
             }
         }
@@ -1884,7 +1887,7 @@ class MainActivity : Activity() {
             if (::memRemote.isInitialized) memRemote.setRun(false, 0, 0)
             return
         }
-        VpnInjectorManager.startVpn(this)
+        VpnInjectorManager.startVpn(this, targetPkg)
 
         Thread {
             try {
@@ -2911,11 +2914,12 @@ class MainActivity : Activity() {
         val vpnIntent = VpnInjectorManager.prepareVpn(this)
         if (vpnIntent != null) {
             pendingCabangStart = true
+            pendingCabangPkg = p.firstOrNull()
             startActivityForResult(vpnIntent, RC_VPN_CABANG)
             return
         }
-        // VPN langsung nyala
-        VpnInjectorManager.startVpn(this)
+        // VPN langsung nyala — target app pertama yang dicentang
+        VpnInjectorManager.startVpn(this, p.firstOrNull())
         saveSet()
         val i = Intent(this, RunnerService::class.java)
         i.putExtra("pkgs", p.toTypedArray())
