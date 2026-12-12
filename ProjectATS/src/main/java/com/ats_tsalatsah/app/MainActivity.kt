@@ -72,7 +72,9 @@ class MainActivity : Activity() {
 
     // ─── VPN tes jaringan ────────────────────────────────────────────────
     private val RC_VPN = 9901
+    private val RC_VPN_CABANG = 9902
     @Volatile private var vpnTestRunning = false
+    private var pendingCabangStart = false
     @Volatile private var vpnTestDone = 0
     @Volatile private var vpnTestTotal = 0
 
@@ -1835,6 +1837,14 @@ class MainActivity : Activity() {
             } else {
                 toast("Izin VPN ditolak")
             }
+        } else if (requestCode == RC_VPN_CABANG) {
+            pendingCabangStart = false
+            if (resultCode == RESULT_OK) {
+                VpnInjectorManager.startVpn(this)
+                doStart()
+            } else {
+                toast("Izin VPN ditolak")
+            }
         }
     }
 
@@ -2874,6 +2884,15 @@ class MainActivity : Activity() {
             alert("Centang aplikasi dulu di tab Apps.")
             return
         }
+        // Minta izin VPN dulu kalau belum
+        val vpnIntent = VpnInjectorManager.prepareVpn(this)
+        if (vpnIntent != null) {
+            pendingCabangStart = true
+            startActivityForResult(vpnIntent, RC_VPN_CABANG)
+            return
+        }
+        // VPN langsung nyala
+        VpnInjectorManager.startVpn(this)
         saveSet()
         val i = Intent(this, RunnerService::class.java)
         i.putExtra("pkgs", p.toTypedArray())
@@ -2980,6 +2999,8 @@ class MainActivity : Activity() {
             startService(i)
         } catch (e: Exception) {
         }
+        // Matikan VPN juga
+        VpnInjectorManager.stopVpn(this)
     }
 
     // =====================================================================
