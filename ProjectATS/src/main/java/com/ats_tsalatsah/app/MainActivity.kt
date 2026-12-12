@@ -1860,6 +1860,16 @@ class MainActivity : Activity() {
                 }
                 AppLog.add("[Net] VPN aktif — mulai pencatatan")
 
+                // Buka MLBB otomatis
+                val mlbbIntent = packageManager.getLaunchIntentForPackage("com.mobile.legends")
+                if (mlbbIntent != null) {
+                    mlbbIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(mlbbIntent)
+                    AppLog.add("[Net] MLBB diluncurkan")
+                } else {
+                    AppLog.add("[Net] MLBB tidak terinstall")
+                }
+
                 // Jalankan putaran sesuai count
                 for (i in 1..vpnTestTotal) {
                     if (!vpnTestRunning) {
