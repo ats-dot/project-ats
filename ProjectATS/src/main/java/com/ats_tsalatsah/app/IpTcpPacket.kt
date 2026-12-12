@@ -61,7 +61,8 @@ object IpTcpPacket {
         payload: ByteArray = EMPTY,
         mssOpt: Boolean = false
     ): ByteArray {
-        val tcpOptLen  = if (mssOpt) 4 else 0
+        // SYN-ACK options: MSS(4) + SACK Permitted(2) + NOP(1) + WScale(3) + NOP+NOP(2) = 12
+        val tcpOptLen  = if (mssOpt) 12 else 0
         val tcpHdrSize = 20 + tcpOptLen
         val totalSize  = 20 + tcpHdrSize + payload.size
         val buf = ByteArray(totalSize)
@@ -91,11 +92,24 @@ object IpTcpPacket {
         w16(buf, t + 16, 0)              // checksum placeholder
         w16(buf, t + 18, 0)              // urgent pointer
 
-        // ── TCP options: MSS=1460 ──────────────────────────────────────────
+        // ── TCP options (SYN-ACK) ──────────────────────────────────────────
         if (mssOpt) {
+            // MSS = 1460
             buf[t + 20] = 0x02           // kind = MSS
             buf[t + 21] = 0x04           // length = 4
             w16(buf, t + 22, 1460)
+            // SACK Permitted
+            buf[t + 24] = 0x04           // kind = SACK Permitted
+            buf[t + 25] = 0x02           // length = 2
+            // NOP (padding)
+            buf[t + 26] = 0x01           // kind = NOP
+            // Window Scale = 7 (effective window = field × 128)
+            buf[t + 27] = 0x03           // kind = Window Scale
+            buf[t + 28] = 0x03           // length = 3
+            buf[t + 29] = 0x07           // shift count = 7
+            // NOP padding to 12 bytes (multiple of 4)
+            buf[t + 30] = 0x01           // kind = NOP
+            buf[t + 31] = 0x01           // kind = NOP
         }
 
         // ── payload ────────────────────────────────────────────────────────

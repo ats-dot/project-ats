@@ -199,7 +199,15 @@ class MlbbTcpSession(
 
             Log.d(TAG, "Connected port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)} noDelay=true")
 
-            // Start writer thread — drain sendQueue ke server (non-blocking untuk TUN loop)
+            // Instant flush — kirim data yg sudah antri SEKARANG, tanpa nunggu thread start
+            val pending = mutableListOf<ByteArray>()
+            sendQueue.drainTo(pending)
+            if (pending.isNotEmpty()) {
+                AppLog.add("[VPN] ⚡ Instant flush ${pending.size} pkt port=$mlbbPort")
+                for (data in pending) out.write(data)
+            }
+
+            // Start writer thread untuk data berikutnya
             thread(name = "mlbb-write-$mlbbPort", isDaemon = true) { serverWriteLoop(out) }
             thread(name = "mlbb-srvread-$mlbbPort", isDaemon = true) { serverReadLoop() }
 
@@ -268,11 +276,6 @@ class MlbbTcpSession(
     // ─────────────────────────────────────────────────────────────────────
 
     private fun serverWriteLoop(out: OutputStream) {
-        // Log queued data dari connection phase
-        val queued = sendQueue.size
-        if (queued > 0) {
-            AppLog.add("[VPN] Flushing $queued queued pkt port=$mlbbPort")
-        }
         try {
             while (!closed) {
                 val data = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
