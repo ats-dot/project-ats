@@ -20,7 +20,11 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.telephony.TelephonyManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -1844,14 +1848,28 @@ class MainActivity : Activity() {
         AppLog.clear()
         AppLog.add("[Net] Tes jaringan dimulai — $count putaran, jeda ${d1}ms")
 
-        // Buka MLBB + VPN langsung bareng
-        val mlbbIntent = packageManager.getLaunchIntentForPackage("com.mobile.legends")
-        if (mlbbIntent != null) {
-            mlbbIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(mlbbIntent)
-            AppLog.add("[Net] MLBB diluncurkan")
+        // Info jaringan lengkap
+        AppLog.add("[Net] ─── Info Jaringan ───")
+        collectNetInfo().lines().forEach { AppLog.add("[Net] $it") }
+        AppLog.add("[Net] ─────────────────────")
+
+        // Buka apk yang dicentang di tab Apps
+        val selPkgs = apps.filter { sel.contains(it.pkg) }
+        if (selPkgs.isEmpty()) {
+            alert("Centang aplikasi dulu di tab Apps.")
+            vpnTestRunning = false
+            if (::memRemote.isInitialized) memRemote.setRun(false, 0, 0)
+            return
+        }
+        val targetPkg = selPkgs.first().pkg
+        val targetName = selPkgs.first().name
+        val appIntent = packageManager.getLaunchIntentForPackage(targetPkg)
+        if (appIntent != null) {
+            appIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(appIntent)
+            AppLog.add("[Net] $targetName diluncurkan")
         } else {
-            AppLog.add("[Net] MLBB tidak terinstall")
+            AppLog.add("[Net] $targetName tidak ditemukan")
             vpnTestRunning = false
             if (::memRemote.isInitialized) memRemote.setRun(false, 0, 0)
             return
@@ -1896,7 +1914,7 @@ class MainActivity : Activity() {
                     val token = VpnInjectorManager.capturedToken()
                     if (ip != null) AppLog.add("[Net] Server: $ip")
                     if (token != null) AppLog.add("[Net] Token: ${token.size} bytes")
-                    if (ip == null && token == null) AppLog.add("[Net] Belum ada koneksi MLBB terdeteksi")
+                    if (ip == null && token == null) AppLog.add("[Net] Belum ada koneksi game terdeteksi")
                 }
 
                 AppLog.add("[Net] Selesai — $vpnTestDone putaran dicatat")
@@ -1908,6 +1926,95 @@ class MainActivity : Activity() {
                 finishVpnTest()
             }
         }.start()
+    }
+
+    private fun collectNetInfo(): String {
+        val sb = StringBuilder()
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val net = cm.activeNetwork
+            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+            val lp = if (net != null) cm.getLinkProperties(net) else null
+
+            // Tipe koneksi
+            val type = when {
+                caps == null -> "Tidak ada jaringan"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Data Seluler"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                else -> "Lainnya"
+            }
+            sb.appendLine("Tipe: $type")
+
+            // WiFi detail
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+                try {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                    val wi = wm.connectionInfo
+                    if (wi != null) {
+                        sb.appendLine("SSID: ${wi.ssid}")
+                        sb.appendLine("RSSI: ${wi.rssi} dBm")
+                        sb.appendLine("Link speed: ${wi.linkSpeed} Mbps")
+                        sb.appendLine("Frekuensi: ${wi.frequency} MHz")
+                    }
+                } catch (_: Exception) {}
+            }
+
+            // Data seluler detail
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+                try {
+                    val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+                    sb.appendLine("Operator: ${tm.networkOperatorName}")
+                    val netType = when (tm.dataNetworkType) {
+                        TelephonyManager.NETWORK_TYPE_LTE -> "4G LTE"
+                        TelephonyManager.NETWORK_TYPE_NR -> "5G NR"
+                        TelephonyManager.NETWORK_TYPE_HSPAP, TelephonyManager.NETWORK_TYPE_HSPA -> "3G HSPA"
+                        TelephonyManager.NETWORK_TYPE_UMTS -> "3G UMTS"
+                        TelephonyManager.NETWORK_TYPE_EDGE -> "2G EDGE"
+                        TelephonyManager.NETWORK_TYPE_GPRS -> "2G GPRS"
+                        else -> "tipe ${tm.dataNetworkType}"
+                    }
+                    sb.appendLine("Jaringan: $netType")
+                } catch (_: Exception) {}
+            }
+
+            // Bandwidth
+            if (caps != null) {
+                val down = caps.linkDownstreamBandwidthKbps
+                val up = caps.linkUpstreamBandwidthKbps
+                if (down > 0) sb.appendLine("Downstream: ${down / 1000} Mbps")
+                if (up > 0) sb.appendLine("Upstream: ${up / 1000} Mbps")
+            }
+
+            // IP & DNS
+            if (lp != null) {
+                val addrs = lp.linkAddresses.map { it.address.hostAddress }
+                if (addrs.isNotEmpty()) sb.appendLine("IP: ${addrs.joinToString(", ")}")
+                val dns = lp.dnsServers.map { it.hostAddress }
+                if (dns.isNotEmpty()) sb.appendLine("DNS: ${dns.joinToString(", ")}")
+            }
+
+            // Status
+            val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            val internet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            sb.appendLine("Internet: ${if (internet) "✓" else "✗"}  Validated: ${if (validated) "✓" else "✗"}")
+
+        } catch (e: Exception) {
+            sb.appendLine("Error: ${e.message}")
+        }
+
+        // Ping test
+        try {
+            val t0 = System.currentTimeMillis()
+            val proc = Runtime.getRuntime().exec("ping -c 1 -W 2 8.8.8.8")
+            val ok = proc.waitFor() == 0
+            val ms = System.currentTimeMillis() - t0
+            sb.appendLine("Ping 8.8.8.8: ${if (ok) "${ms}ms" else "gagal"}")
+        } catch (_: Exception) {
+            sb.appendLine("Ping: tidak bisa dijalankan")
+        }
+
+        return sb.toString().trimEnd()
     }
 
     private fun updateVpnProgress() {
