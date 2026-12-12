@@ -383,8 +383,9 @@ class MlbbVpnService : VpnService() {
             val mlbbPort = srcPort
             val srvIp    = dstIp(buf)
             val srvPort  = dstPort
-            val isGame   = (dstPort == GAME_PORT || dstPort == BBC_PORT ||
-                             dstPort == ADV_GAME_PORT || dstPort == ADV_LOGIN_PORT)
+            val isMlbbGame = (dstPort == GAME_PORT || dstPort == BBC_PORT)
+            val isAdvGame  = (dstPort == ADV_GAME_PORT || dstPort == ADV_LOGIN_PORT)
+            val isGame     = isMlbbGame || isAdvGame
 
             // Log koneksi unik
             val connKey = "TCP→$dstIpStr:$dstPort"
@@ -396,12 +397,13 @@ class MlbbVpnService : VpnService() {
 
             val session = sessions.getOrPut(key) {
                 val srvIpStr = IpTcpPacket.intToIp(srvIp)
-                Log.d(TAG, "New session mlbb:$mlbbPort → $srvIpStr:$srvPort (game=$isGame)")
+                Log.d(TAG, "New session mlbb:$mlbbPort → $srvIpStr:$srvPort (game=$isGame mlbb=$isMlbbGame)")
                 AppLog.add("[VPN] Sesi baru: port $mlbbPort → $srvIpStr:$srvPort${if (isGame) " 🎮" else ""}")
                 MlbbTcpSession(
                     mlbbIp = mlbbIp, mlbbPort = mlbbPort,
                     serverIp = srvIp, serverPort = srvPort,
-                    gamePortOnly = isGame,
+                    // gamePortOnly=true HANYA untuk MLBB — ADV pake passthrough
+                    gamePortOnly = isMlbbGame,
                     writeToTun = ::writeToTun,
                     vpnService = this@MlbbVpnService,
                     onClosed = { sessions.remove(key) }

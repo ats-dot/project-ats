@@ -59,6 +59,10 @@ class MlbbTcpSession(
 
     @Volatile private var closed = false
 
+    // ─── Pending data buffer (data yang masuk sebelum server siap) ────────
+    private val pendingLock = Any()
+    private val pendingPayloads = mutableListOf<ByteArray>()
+
     // ─── Token capture / data intercept callbacks ─────────────────────────
 
     /** Invoked once per session when 924E session token is captured. */
@@ -80,16 +84,20 @@ class MlbbTcpSession(
     fun onPacket(pkt: ByteArray, len: Int) {
         if (closed) return
         with(IpTcpPacket) {
+            val hasPayload = payloadLen(pkt, len) > 0
             when {
                 isRst(pkt) -> { close("RST dari MLBB"); return }
                 isSyn(pkt) && !isAck(pkt)
                         && state == State.SYN_RCVD -> handleSyn(pkt)
-                isAck(pkt) && !isPsh(pkt)
+                // Handshake ACK tanpa data
+                isAck(pkt) && !hasPayload
                         && state == State.SYN_RCVD -> handleHandshakeAck()
-                state == State.ESTABLISHED
-                        && payloadLen(pkt, len) > 0 -> handleData(pkt, len)
+                // Data — terima baik saat SYN_RCVD maupun ESTABLISHED
+                hasPayload && (state == State.SYN_RCVD || state == State.ESTABLISHED)
+                        -> handleData(pkt, len)
                 isAck(pkt) && state == State.ESTABLISHED -> { /* ack, skip */ }
-                isFin(pkt) && state == State.ESTABLISHED -> handleFin(pkt)
+                isFin(pkt) && (state == State.ESTABLISHED || state == State.SYN_RCVD)
+                        -> handleFin(pkt)
             }
         }
     }
@@ -164,8 +172,12 @@ class MlbbTcpSession(
                 ), 8_000
             )
             serverSocket = sock
-            serverOut = sock.getOutputStream()
+            val out = sock.getOutputStream()
             serverIn  = sock.getInputStream()
+            serverOut = out  // Set volatile AFTER stream ready
+
+            // Flush data yang ter-buffer selama connect
+            flushPending(out)
 
             // Send SYN-ACK to MLBB
             val synAck = IpTcpPacket.craft(
@@ -219,13 +231,41 @@ class MlbbTcpSession(
             patched
         }
 
+        val out = serverOut
+        if (out == null) {
+            // Server belum konek — buffer, jangan drop
+            synchronized(pendingLock) {
+                pendingPayloads.add(forward.copyOf())
+            }
+            Log.d(TAG, "Buffered ${forward.size}B port=$mlbbPort (server belum siap)")
+            return
+        }
+
         try {
-            val out = serverOut ?: return
+            // Flush pending data dulu
+            flushPending(out)
             synchronized(out) { out.write(forward) }
         } catch (e: IOException) {
             Log.e(TAG, "Forward to server failed: $e")
             close("handleData forward failed: $e")
         }
+    }
+
+    /** Flush semua data yang ter-buffer saat menunggu koneksi server */
+    private fun flushPending(out: OutputStream) {
+        val pending: List<ByteArray>
+        synchronized(pendingLock) {
+            if (pendingPayloads.isEmpty()) return
+            pending = pendingPayloads.toList()
+            pendingPayloads.clear()
+        }
+        synchronized(out) {
+            for (p in pending) {
+                out.write(p)
+            }
+        }
+        AppLog.add("[VPN] Flushed ${pending.size} buffered pkt port=$mlbbPort")
+        Log.i(TAG, "Flushed ${pending.size} pending payloads port=$mlbbPort")
     }
 
     private fun handleFin(pkt: ByteArray) {
