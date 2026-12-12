@@ -8,6 +8,8 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -35,6 +37,7 @@ class MlbbTcpSession(
     companion object {
         private const val TAG = "MlbbSession"
         private const val MAX_MLBB_PKT = 4096
+        private const val MAX_SEGMENT = 1460   // MSS — max payload per TUN packet
     }
 
     // ─── TCP state machine ────────────────────────────────────────────────
@@ -60,9 +63,9 @@ class MlbbTcpSession(
     @Volatile private var closed = false
     @Volatile private var connecting = false
 
-    // ─── Pending data buffer (data yang masuk sebelum server siap) ────────
-    private val pendingLock = Any()
-    private val pendingPayloads = mutableListOf<ByteArray>()
+    // ─── Async write queue (decouple TUN read dari server write) ────────
+    private val sendQueue = LinkedBlockingQueue<ByteArray>(512)
+    private val writeLock = Any()   // Sinkronisasi antara sendQueue writer dan inject()
 
     // ─── Token capture / data intercept callbacks ─────────────────────────
 
@@ -118,7 +121,7 @@ class MlbbTcpSession(
         patched[10] = next.toByte()
 
         return try {
-            synchronized(out) { out.write(patched) }
+            synchronized(writeLock) { out.write(patched) }
             pendingSeqBump += 1
             Log.i(TAG, "Injected ${patched.size}B appSeq=$next port=$mlbbPort")
             true
@@ -137,7 +140,7 @@ class MlbbTcpSession(
         if (state != State.ESTABLISHED) return false
         val out = serverOut ?: return false
         return try {
-            synchronized(out) { out.write(pkt) }
+            synchronized(writeLock) { out.write(pkt) }
             if (pkt.size >= 10 && pkt[8] == 0x02.toByte() && pkt[9] == 0x01.toByte()) {
                 pendingSeqBump += 1
                 Log.i(TAG, "injectRaw klaim-type ${pkt.size}B port=$mlbbPort (pendingBump=$pendingSeqBump)")
@@ -194,11 +197,10 @@ class MlbbTcpSession(
             serverIn  = sock.getInputStream()
             serverOut = out  // Set volatile AFTER stream ready
 
-            // Flush data yang ter-buffer selama connect
-            flushPending(out)
-
             Log.d(TAG, "Connected port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)} noDelay=true")
 
+            // Start writer thread — drain sendQueue ke server (non-blocking untuk TUN loop)
+            thread(name = "mlbb-write-$mlbbPort", isDaemon = true) { serverWriteLoop(out) }
             thread(name = "mlbb-srvread-$mlbbPort", isDaemon = true) { serverReadLoop() }
 
         } catch (e: Exception) {
@@ -239,41 +241,11 @@ class MlbbTcpSession(
             patched
         }
 
-        val out = serverOut
-        if (out == null) {
-            // Server belum konek — buffer, jangan drop
-            synchronized(pendingLock) {
-                pendingPayloads.add(forward.copyOf())
-            }
-            Log.d(TAG, "Buffered ${forward.size}B port=$mlbbPort (server belum siap)")
-            return
+        // Non-blocking: masukkan ke queue, writer thread yg kirim ke server
+        // Ini KRUSIAL — jangan pernah block TUN read loop dgn socket write
+        if (!sendQueue.offer(forward.copyOf())) {
+            AppLog.add("[VPN] ⚠️ Send queue full port=$mlbbPort — ${forward.size}B dropped")
         }
-
-        try {
-            // Flush pending data dulu
-            flushPending(out)
-            synchronized(out) { out.write(forward) }
-        } catch (e: IOException) {
-            Log.e(TAG, "Forward to server failed: $e")
-            close("handleData forward failed: $e")
-        }
-    }
-
-    /** Flush semua data yang ter-buffer saat menunggu koneksi server */
-    private fun flushPending(out: OutputStream) {
-        val pending: List<ByteArray>
-        synchronized(pendingLock) {
-            if (pendingPayloads.isEmpty()) return
-            pending = pendingPayloads.toList()
-            pendingPayloads.clear()
-        }
-        synchronized(out) {
-            for (p in pending) {
-                out.write(p)
-            }
-        }
-        AppLog.add("[VPN] Flushed ${pending.size} buffered pkt port=$mlbbPort")
-        Log.i(TAG, "Flushed ${pending.size} pending payloads port=$mlbbPort")
     }
 
     private fun handleFin(pkt: ByteArray) {
@@ -292,7 +264,30 @@ class MlbbTcpSession(
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // Server read loop
+    // Server write loop — drain sendQueue ke server socket (async)
+    // ─────────────────────────────────────────────────────────────────────
+
+    private fun serverWriteLoop(out: OutputStream) {
+        // Log queued data dari connection phase
+        val queued = sendQueue.size
+        if (queued > 0) {
+            AppLog.add("[VPN] Flushing $queued queued pkt port=$mlbbPort")
+        }
+        try {
+            while (!closed) {
+                val data = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
+                synchronized(writeLock) { out.write(data) }
+            }
+        } catch (e: IOException) {
+            if (!closed) {
+                AppLog.add("[VPN] Write error port=$mlbbPort: $e")
+                close("serverWriteLoop: $e")
+            }
+        } catch (_: InterruptedException) {}
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Server read loop — relay server→app via TUN, MSS-segmented
     // ─────────────────────────────────────────────────────────────────────
 
     private fun serverReadLoop() {
@@ -309,17 +304,28 @@ class MlbbTcpSession(
                     break
                 }
                 val data = buf.copyOf(n)
-                val psh = IpTcpPacket.craft(
-                    srcIp = serverIp, srcPort = serverPort,
-                    dstIp = mlbbIp,   dstPort = mlbbPort,
-                    seq = ourSeq, ack = mlbbNextSeq,
-                    flags = 0x18,   // PSH+ACK
-                    payload = data
-                )
-                ourSeq = (ourSeq + n) and 0xFFFFFFFFL
-                writeToTun(psh)
+
+                // Split jadi MSS-sized segments — hindari oversized TUN packets
+                var off = 0
+                while (off < data.size) {
+                    val seg = minOf(MAX_SEGMENT, data.size - off)
+                    val chunk = if (off == 0 && seg == data.size) data
+                               else data.copyOfRange(off, off + seg)
+                    // PSH hanya di segment terakhir
+                    val flags = if (off + seg >= data.size) 0x18 else 0x10
+                    val psh = IpTcpPacket.craft(
+                        srcIp = serverIp, srcPort = serverPort,
+                        dstIp = mlbbIp,   dstPort = mlbbPort,
+                        seq = ourSeq, ack = mlbbNextSeq,
+                        flags = flags,
+                        payload = chunk
+                    )
+                    ourSeq = (ourSeq + seg) and 0xFFFFFFFFL
+                    writeToTun(psh)
+                    off += seg
+                }
+
                 if (gamePortOnly) onServerData?.invoke(data)
-                // InjectionEngine: scan S→C packets (response watcher, template capture, Zstd bundles)
                 if (gamePortOnly) {
                     try {
                         InjectionEngine.processServerPacket(data, data.size)
@@ -327,7 +333,7 @@ class MlbbTcpSession(
                         AppLog.add("[VPN] ⚠️ processServerPacket err port=$mlbbPort (loop lanjut): ${e.message}")
                     }
                 }
-                if (gamePortOnly) scanFor924E(data)   // Skip scanning buat passthrough
+                if (gamePortOnly) scanFor924E(data)
             }
         } catch (e: Exception) {
             if (!closed) {

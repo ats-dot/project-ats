@@ -22,6 +22,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -72,8 +73,8 @@ class MlbbVpnService : VpnService() {
     // Active TCP sessions keyed by (mlbbIp, mlbbPort, serverIp)
     private val sessions = ConcurrentHashMap<Long, MlbbTcpSession>()
 
-    // TUN write lock
-    private val tunLock = Any()
+    // TUN write queue — dedicated writer thread, zero lock contention
+    private val tunWriteQueue = LinkedBlockingQueue<ByteArray>()
     private var tunOut: FileOutputStream? = null
 
     // Diagnostic counters
@@ -214,6 +215,7 @@ class MlbbVpnService : VpnService() {
             }
             cm.registerDefaultNetworkCallback(netCallback!!)
 
+            thread(name = "mlbb-tun-writer", isDaemon = true) { tunWriteLoop() }
             thread(name = "mlbb-tun-reader", isDaemon = true) { tunReadLoop(fd) }
             // Diagnostic: log packet counts every 10s
             thread(name = "mlbb-tun-diag", isDaemon = true) {
@@ -603,12 +605,37 @@ class MlbbVpnService : VpnService() {
     // ─────────────────────────────────────────────────────────────────────
 
     fun writeToTun(pkt: ByteArray) {
-        synchronized(tunLock) {
-            try {
-                tunOut?.write(pkt)
-            } catch (e: Exception) {
-                if (running.get()) Log.e(TAG, "TUN write failed: $e") else Unit
+        tunWriteQueue.offer(pkt)
+    }
+
+    /**
+     * Dedicated TUN writer thread — semua write ke TUN lewat sini.
+     * Eliminasi lock contention dari 10+ serverReadLoop threads.
+     */
+    private fun tunWriteLoop() {
+        val out = tunOut ?: return
+        try {
+            while (running.get()) {
+                val pkt = tunWriteQueue.poll(200, java.util.concurrent.TimeUnit.MILLISECONDS)
+                if (pkt != null) {
+                    out.write(pkt)
+                    // Drain batch — tulis semua yg sudah ada di queue tanpa blocking
+                    var batch = 0
+                    while (batch < 64) {
+                        val next = tunWriteQueue.poll() ?: break
+                        out.write(next)
+                        batch++
+                    }
+                }
             }
+        } catch (e: Exception) {
+            if (running.get()) Log.e(TAG, "TUN write loop failed: $e")
+        }
+        // Drain remaining
+        var pkt = tunWriteQueue.poll()
+        while (pkt != null) {
+            try { out.write(pkt) } catch (_: Exception) {}
+            pkt = tunWriteQueue.poll()
         }
     }
 
