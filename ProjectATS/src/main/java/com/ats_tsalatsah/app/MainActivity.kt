@@ -1942,22 +1942,41 @@ class MainActivity : Activity() {
         val sb = StringBuilder()
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            val net = cm.activeNetwork
-            val caps = if (net != null) cm.getNetworkCapabilities(net) else null
-            val lp = if (net != null) cm.getLinkProperties(net) else null
+
+            // Cari jaringan asli (WiFi / Cellular) — bukan VPN
+            var realNet = cm.activeNetwork
+            var realCaps = if (realNet != null) cm.getNetworkCapabilities(realNet) else null
+            var realLp = if (realNet != null) cm.getLinkProperties(realNet) else null
+
+            // Kalau active network = VPN, cari underlying WiFi/Cell
+            val isVpn = realCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            if (isVpn) {
+                sb.appendLine("VPN: aktif")
+                for (n in cm.allNetworks) {
+                    val c = cm.getNetworkCapabilities(n) ?: continue
+                    if (c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                    if (c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                        realNet = n
+                        realCaps = c
+                        realLp = cm.getLinkProperties(n)
+                        break
+                    }
+                }
+            }
 
             // Tipe koneksi
             val type = when {
-                caps == null -> "Tidak ada jaringan"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Data Seluler"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+                realCaps == null -> "Tidak ada jaringan"
+                realCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WiFi"
+                realCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Data Seluler"
+                realCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
                 else -> "Lainnya"
             }
             sb.appendLine("Tipe: $type")
 
             // WiFi detail
-            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
+            if (realCaps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) {
                 try {
                     val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
                     val wi = wm.connectionInfo
@@ -1971,7 +1990,7 @@ class MainActivity : Activity() {
             }
 
             // Data seluler detail
-            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
+            if (realCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) {
                 try {
                     val tm = getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
                     sb.appendLine("Operator: ${tm.networkOperatorName}")
@@ -1989,24 +2008,24 @@ class MainActivity : Activity() {
             }
 
             // Bandwidth
-            if (caps != null) {
-                val down = caps.linkDownstreamBandwidthKbps
-                val up = caps.linkUpstreamBandwidthKbps
+            if (realCaps != null) {
+                val down = realCaps.linkDownstreamBandwidthKbps
+                val up = realCaps.linkUpstreamBandwidthKbps
                 if (down > 0) sb.appendLine("Downstream: ${down / 1000} Mbps")
                 if (up > 0) sb.appendLine("Upstream: ${up / 1000} Mbps")
             }
 
-            // IP & DNS
-            if (lp != null) {
-                val addrs = lp.linkAddresses.map { it.address.hostAddress }
+            // IP & DNS dari jaringan asli
+            if (realLp != null) {
+                val addrs = realLp.linkAddresses.map { it.address.hostAddress }
                 if (addrs.isNotEmpty()) sb.appendLine("IP: ${addrs.joinToString(", ")}")
-                val dns = lp.dnsServers.map { it.hostAddress }
+                val dns = realLp.dnsServers.map { it.hostAddress }
                 if (dns.isNotEmpty()) sb.appendLine("DNS: ${dns.joinToString(", ")}")
             }
 
             // Status
-            val validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
-            val internet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val validated = realCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+            val internet = realCaps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
             sb.appendLine("Internet: ${if (internet) "✓" else "✗"}  Validated: ${if (validated) "✓" else "✗"}")
 
         } catch (e: Exception) {
