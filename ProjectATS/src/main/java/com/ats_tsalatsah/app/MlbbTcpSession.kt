@@ -67,6 +67,17 @@ class MlbbTcpSession(
     private val sendQueue = LinkedBlockingQueue<ByteArray>(512)
     private val writeLock = Any()   // Sinkronisasi antara sendQueue writer dan inject()
 
+    // ─── Diagnostic counters ────────────────────────────────────────────
+    private val totalAppToServer = AtomicInteger(0)   // bytes app → server
+    private val totalServerToApp = AtomicInteger(0)   // bytes server → app
+    private val pktAppToServer   = AtomicInteger(0)   // packet count app → server
+    private val pktServerToApp   = AtomicInteger(0)   // packet count server → app
+    private var connectStartMs   = 0L
+    private var firstDataFromApp = 0L
+    private var firstDataFromSrv = 0L
+    private var highestSeqSeen   = -1L                // retransmission detection
+    private var retransmitCount  = AtomicInteger(0)   // jumlah retransmit yang di-skip
+
     // ─── Token capture / data intercept callbacks ─────────────────────────
 
     /** Invoked once per session when 924E session token is captured. */
@@ -180,12 +191,16 @@ class MlbbTcpSession(
     }
 
     private fun connectToServer() {
+        connectStartMs = System.currentTimeMillis()
         try {
+            val serverIpStr = IpTcpPacket.intToIp(serverIp)
+            AppLog.add("[VPN] 🔌 Connecting port=$mlbbPort → $serverIpStr:$serverPort ...")
+
             val sock = Socket()
             vpnService.protect(sock)
             sock.connect(
                 InetSocketAddress(
-                    InetAddress.getByName(IpTcpPacket.intToIp(serverIp)),
+                    InetAddress.getByName(serverIpStr),
                     serverPort
                 ), 8_000
             )
@@ -197,7 +212,8 @@ class MlbbTcpSession(
             serverIn  = sock.getInputStream()
             serverOut = out  // Set volatile AFTER stream ready
 
-            Log.d(TAG, "Connected port=$mlbbPort server=${IpTcpPacket.intToIp(serverIp)} noDelay=true")
+            val connectMs = System.currentTimeMillis() - connectStartMs
+            AppLog.add("[VPN] ✅ Connected port=$mlbbPort → $serverIpStr:$serverPort in ${connectMs}ms")
 
             // Instant flush — kirim data yg sudah antri SEKARANG, tanpa nunggu thread start
             val pending = mutableListOf<ByteArray>()
@@ -212,8 +228,9 @@ class MlbbTcpSession(
             thread(name = "mlbb-srvread-$mlbbPort", isDaemon = true) { serverReadLoop() }
 
         } catch (e: Exception) {
-            Log.e(TAG, "Connect to server failed: $e")
-            AppLog.add("[VPN] Gagal konek ke server port=$mlbbPort: $e")
+            val connectMs = System.currentTimeMillis() - connectStartMs
+            Log.e(TAG, "Connect to server failed after ${connectMs}ms: $e")
+            AppLog.add("[VPN] ❌ Gagal konek ke server port=$mlbbPort setelah ${connectMs}ms: $e")
             sendRst()
             close("connectToServer gagal: $e")
         }
@@ -228,7 +245,28 @@ class MlbbTcpSession(
 
     private fun handleData(pkt: ByteArray, len: Int) {
         val payload = IpTcpPacket.payload(pkt, len)
-        mlbbNextSeq = (IpTcpPacket.tcpSeq(pkt) + payload.size) and 0xFFFFFFFFL
+        val incomingSeq = IpTcpPacket.tcpSeq(pkt)
+        val nextSeqAfter = (incomingSeq + payload.size) and 0xFFFFFFFFL
+
+        // ── Retransmission detection ─────────────────────────────────────
+        // Kalau seq ini sudah pernah diproses, ACK aja tapi JANGAN forward
+        // Ini KRUSIAL untuk TLS — data duplikat bikin record boundary rusak
+        if (highestSeqSeen >= 0) {
+            // seq < highestSeqSeen berarti data lama (retransmit)
+            val seqDiff = (incomingSeq - highestSeqSeen) and 0xFFFFFFFFL
+            if (seqDiff > 0x80000000L) {
+                // Wraparound: seq lebih kecil dari highest = retransmit
+                val cnt = retransmitCount.incrementAndGet()
+                mlbbNextSeq = (highestSeqSeen) and 0xFFFFFFFFL
+                sendAck()
+                if (cnt <= 5 || cnt % 10 == 0) {
+                    AppLog.add("[VPN] 🔄 Retransmit #$cnt SKIP port=$mlbbPort seq=$incomingSeq (expected≥$highestSeqSeen) ${payload.size}B")
+                }
+                return
+            }
+        }
+        highestSeqSeen = nextSeqAfter
+        mlbbNextSeq = nextSeqAfter
 
         if (state == State.SYN_RCVD && serverOut != null) {
             state = State.ESTABLISHED
@@ -238,6 +276,17 @@ class MlbbTcpSession(
         }
 
         sendAck()
+
+        // ── Diagnostic logging ───────────────────────────────────────────
+        val pktNum = pktAppToServer.incrementAndGet()
+        val totalBytes = totalAppToServer.addAndGet(payload.size)
+        if (firstDataFromApp == 0L) {
+            firstDataFromApp = System.currentTimeMillis()
+            AppLog.add("[VPN] 📤 First data app→srv port=$mlbbPort ${payload.size}B")
+        }
+        if (pktNum <= 10 || pktNum % 25 == 0) {
+            AppLog.add("[VPN] 📤 app→srv #$pktNum port=$mlbbPort ${payload.size}B (total=${totalBytes}B)")
+        }
 
         // Parse / optionally patch application-level SEQ, then forward
         val patched = if (gamePortOnly) trackAndPatch(payload) else payload
@@ -301,12 +350,26 @@ class MlbbTcpSession(
                 val n = input.read(buf)
                 if (n <= 0) {
                     if (!closed) {
-                        AppLog.add("[VPN] Server tutup koneksi port=$mlbbPort — kirim FIN ke MLBB")
+                        val totalIn = totalAppToServer.get()
+                        val totalOut = totalServerToApp.get()
+                        AppLog.add("[VPN] Server tutup koneksi port=$mlbbPort — app→srv=${totalIn}B srv→app=${totalOut}B retransmit=${retransmitCount.get()}")
                         sendFin()
                     }
                     break
                 }
                 val data = buf.copyOf(n)
+
+                // ── Diagnostic logging server→app ────────────────────────
+                val pktNum = pktServerToApp.incrementAndGet()
+                val totalBytes = totalServerToApp.addAndGet(n)
+                if (firstDataFromSrv == 0L) {
+                    firstDataFromSrv = System.currentTimeMillis()
+                    val sinceConnect = firstDataFromSrv - connectStartMs
+                    AppLog.add("[VPN] 📥 First response srv→app port=$mlbbPort ${n}B (${sinceConnect}ms after connect)")
+                }
+                if (pktNum <= 10 || pktNum % 25 == 0) {
+                    AppLog.add("[VPN] 📥 srv→app #$pktNum port=$mlbbPort ${n}B (total=${totalBytes}B)")
+                }
 
                 // Split jadi MSS-sized segments — hindari oversized TUN packets
                 var off = 0
@@ -484,7 +547,14 @@ class MlbbTcpSession(
         closed = true
         state = State.CLOSED
         try { serverSocket?.close() } catch (_: Exception) {}
-        AppLog.add("[VPN] Sesi port=$mlbbPort TUTUP: $reason")
+        val totalIn = totalAppToServer.get()
+        val totalOut = totalServerToApp.get()
+        val retrans = retransmitCount.get()
+        val durationMs = if (connectStartMs > 0) System.currentTimeMillis() - connectStartMs else 0
+        AppLog.add("[VPN] 📊 Sesi port=$mlbbPort TUTUP: $reason | " +
+            "app→srv=${totalIn}B(${pktAppToServer.get()}pkt) " +
+            "srv→app=${totalOut}B(${pktServerToApp.get()}pkt) " +
+            "retransmit=$retrans durasi=${durationMs}ms")
         onClosed()
         Log.d(TAG, "Session closed port=$mlbbPort reason=$reason")
     }
