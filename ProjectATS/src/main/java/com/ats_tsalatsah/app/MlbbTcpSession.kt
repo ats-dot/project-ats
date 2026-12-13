@@ -399,6 +399,16 @@ class MlbbTcpSession(
     // First fragment ~1036B, second ~105B, total ~1141B.
     // Returns null while accumulating, patched bytes when complete.
     private fun accumulateAndPatchLogin(data: ByteArray): ByteArray? {
+        // First data: cek apakah ini ADV protocol (byte[4..5] = 70 00)
+        // Kalo bukan (misal MLBB Beta pake Zstd), skip accumulator — langsung terusin
+        if (loginBuf.size() == 0 && data.size >= 6) {
+            if (data[4] != 0x70.toByte() || data[5] != 0x00.toByte()) {
+                loginPatched = true   // matikan accumulator untuk sesi ini
+                AppLog.add("[VPN] 📦 Port 30021 bukan format ADV (byte[4..5]=0x${"%02X".format(data[4])}${"%02X".format(data[5])}), passthrough")
+                return data
+            }
+        }
+
         loginBuf.write(data)
         val accumulated = loginBuf.toByteArray()
 
