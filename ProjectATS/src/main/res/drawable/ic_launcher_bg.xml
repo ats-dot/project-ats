@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Latar ikon: atas terang (bidang tajam), bawah gelap (kabut + pinus). Garis belah di tengah. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:fillColor="#ECEEED"
+        android:pathData="M0,0H108V54H0Z" />
+    <path android:fillColor="#151717"
+        android:pathData="M0,54H108V108H0Z" />
+    <path android:fillColor="#DADDDC"
+        android:pathData="M0,54 L0,40.32 L40.32,54 Z" />
+    <path android:fillColor="#DADDDC"
+        android:pathData="M108,54 L108,42.48 L67.68,54 Z" />
+    <path android:fillColor="#FFFFFF" android:fillAlpha="0.07"
+        android:pathData="M-0.72,62.64 a38.88,8.64 0 1,0 77.76,0 a38.88,8.64 0 1,0 -77.76,0 Z" />
+    <path android:fillColor="#FFFFFF" android:fillAlpha="0.05"
+        android:pathData="M43.92,71.28 a33.12,7.2 0 1,0 66.24,0 a33.12,7.2 0 1,0 -66.24,0 Z" />
+    <path android:fillColor="#0A0B0B"
+        android:pathData="M26.64,65.52 L29.81,72.86 L28.37,72.86 L31.82,80.7 L29.52,80.7 L33.84,90 L19.44,90 L23.76,80.7 L21.46,80.7 L24.91,72.86 L23.47,72.86 Z" />
+    <path android:fillColor="#0A0B0B"
+        android:pathData="M81.36,61.2 L84.84,69.84 L83.26,69.84 L87.06,79.06 L84.53,79.06 L89.28,90 L73.44,90 L78.19,79.06 L75.66,79.06 L79.46,69.84 L77.88,69.84 Z" />
+    <path android:fillColor="#0A0B0B"
+        android:pathData="M68.4,72.72 L70.62,77.9 L69.61,77.9 L72.03,83.43 L70.42,83.43 L73.44,90 L63.36,90 L66.38,83.43 L64.77,83.43 L67.19,77.9 L66.18,77.9 Z" />
+    <path android:fillColor="#0A0B0B"
+        android:pathData="M0,90H108V108H0Z" />
+    <path android:strokeColor="#3A3F3E" android:strokeWidth="1.4"
+        android:pathData="M74.16,23.76 L84.24,23.76 L84.24,33.84" />
+    <path android:strokeColor="#8E9493" android:strokeWidth="1.4"
+        android:pathData="M78.48,28.08 L81.36,28.08 L81.36,30.96" />
+</vector>

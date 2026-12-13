@@ -394,14 +394,10 @@ class MlbbTcpSession(
         }
     }
 
-    /**
-     * Accumulate login packet fragments on port 30021.
-     * Login packet format: [4B big-endian length][payload...]
-     * First fragment ~1036B, second ~105B, total ~1141B.
-     *
-     * Returns null while accumulating (don't forward yet),
-     * returns patched full message when complete.
-     */
+    // Accumulate login packet fragments on port 30021.
+    // Login packet format: 4B big-endian length + payload
+    // First fragment ~1036B, second ~105B, total ~1141B.
+    // Returns null while accumulating, patched bytes when complete.
     private fun accumulateAndPatchLogin(data: ByteArray): ByteArray? {
         loginBuf.write(data)
         val accumulated = loginBuf.toByteArray()

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_label">Project ats (baca layar)</string>
+    <string name="a11y_desc">Mengambil screenshot untuk membaca teks di layar (OCR) dan mengetuk tombol secara otomatis selama sesi Project ats berjalan. Tidak membaca isi jendela aplikasi lain dan tidak mengirim data ke mana pun.</string>
+</resources>
