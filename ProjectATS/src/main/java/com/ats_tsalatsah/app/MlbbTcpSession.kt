@@ -8,6 +8,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -38,6 +39,73 @@ class MlbbTcpSession(
         private const val TAG = "MlbbSession"
         private const val MAX_MLBB_PKT = 4096
         private const val MAX_SEGMENT = 1460   // MSS — max payload per TUN packet
+
+        // ─── Persistent fake device IDs — 1 set per app session ─────────
+        private val FAKE_UUID = UUID.randomUUID().toString()
+        private val FAKE_ADID = UUID.randomUUID().toString()
+
+        // Pattern: 36 chars UUID = 00000000-0000-0000-0000-000000000000
+        private val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
+        private val ZERO_UUID_BYTES = ZERO_UUID.toByteArray(Charsets.US_ASCII)
+        private val FAKE_UUID_BYTES = FAKE_UUID.toByteArray(Charsets.US_ASCII)
+        private val FAKE_ADID_BYTES = FAKE_ADID.toByteArray(Charsets.US_ASCII)
+
+        init {
+            AppLog.add("[VPN] 🆔 Fake UUID: $FAKE_UUID")
+            AppLog.add("[VPN] 🆔 Fake ADID: $FAKE_ADID")
+        }
+
+        /**
+         * Patch login packet on port 30021:
+         * Replace zeroed UUIDs with random persistent ones.
+         *
+         * Login packet structure:
+         *   [4B length][2B proto=7000][1B type=01][...payload with ASCII UUIDs...]
+         *
+         * UUIDs appear as ASCII "00000000-0000-0000-0000-000000000000" (36 bytes).
+         * First occurrence = device UUID, inside gps_adid= block = advertising ID.
+         */
+        fun patchLoginPacket(data: ByteArray): ByteArray {
+            val str = String(data, Charsets.US_ASCII)
+
+            // Cari gps_adid= dulu untuk bedain UUID device vs ads ID
+            val adidPrefix = "gps_adid="
+            val adidIdx = str.indexOf(adidPrefix)
+
+            var patched = data.copyOf()
+            var replacements = 0
+
+            // Replace SEMUA zero UUID instances
+            var searchFrom = 0
+            while (true) {
+                val idx = indexOf(patched, ZERO_UUID_BYTES, searchFrom)
+                if (idx < 0) break
+
+                // Tentukan: ini gps_adid atau device UUID?
+                val isAdid = adidIdx >= 0 && idx > adidIdx && idx <= adidIdx + adidPrefix.length + 2
+                val replacement = if (isAdid) FAKE_ADID_BYTES else FAKE_UUID_BYTES
+
+                System.arraycopy(replacement, 0, patched, idx, 36)
+                replacements++
+                searchFrom = idx + 36
+            }
+
+            if (replacements > 0) {
+                AppLog.add("[VPN] 🔧 Login packet PATCHED: $replacements UUID(s) replaced")
+            }
+            return patched
+        }
+
+        /** Find needle in haystack starting from offset */
+        private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int = 0): Int {
+            outer@ for (i in from..haystack.size - needle.size) {
+                for (j in needle.indices) {
+                    if (haystack[i + j] != needle[j]) continue@outer
+                }
+                return i
+            }
+            return -1
+        }
     }
 
     // ─── TCP state machine ────────────────────────────────────────────────
@@ -62,6 +130,11 @@ class MlbbTcpSession(
 
     @Volatile private var closed = false
     @Volatile private var connecting = false
+
+    // ─── Login packet accumulator (port 30021) ────────────────────────
+    private val loginBuf = java.io.ByteArrayOutputStream()
+    private var loginMsgLen = -1       // expected full message length from header
+    private var loginPatched = false   // sudah di-patch?
 
     // ─── Async write queue (decouple TUN read dari server write) ────────
     private val sendQueue = LinkedBlockingQueue<ByteArray>(512)
@@ -299,17 +372,65 @@ class MlbbTcpSession(
         val patched = if (gamePortOnly) trackAndPatch(payload) else payload
 
         // InjectionEngine: scan C→S packets (BBC Gift Receiver ID swap, template capture)
-        val forward = if (gamePortOnly) {
+        val afterEngine = if (gamePortOnly) {
             InjectionEngine.processClientPacket(patched, patched.size)
         } else {
             patched
         }
 
-        // Non-blocking: masukkan ke queue, writer thread yg kirim ke server
-        // Ini KRUSIAL — jangan pernah block TUN read loop dgn socket write
-        if (!sendQueue.offer(forward.copyOf())) {
-            AppLog.add("[VPN] ⚠️ Send queue full port=$mlbbPort — ${forward.size}B dropped")
+        // ── Port 30021: accumulate + patch login packet ─────────────────
+        val forward = if (serverPort == 30021 && !loginPatched) {
+            accumulateAndPatchLogin(afterEngine)
+        } else {
+            afterEngine
         }
+
+        if (forward != null) {
+            // Non-blocking: masukkan ke queue, writer thread yg kirim ke server
+            // Ini KRUSIAL — jangan pernah block TUN read loop dgn socket write
+            if (!sendQueue.offer(forward.copyOf())) {
+                AppLog.add("[VPN] ⚠️ Send queue full port=$mlbbPort — ${forward.size}B dropped")
+            }
+        }
+    }
+
+    /**
+     * Accumulate login packet fragments on port 30021.
+     * Login packet format: [4B big-endian length][payload...]
+     * First fragment ~1036B, second ~105B, total ~1141B.
+     *
+     * Returns null while accumulating (don't forward yet),
+     * returns patched full message when complete.
+     */
+    private fun accumulateAndPatchLogin(data: ByteArray): ByteArray? {
+        loginBuf.write(data)
+        val accumulated = loginBuf.toByteArray()
+
+        // Parse length dari header (first 4 bytes, big-endian)
+        if (loginMsgLen < 0 && accumulated.size >= 4) {
+            loginMsgLen = ((accumulated[0].toInt() and 0xFF) shl 24) or
+                          ((accumulated[1].toInt() and 0xFF) shl 16) or
+                          ((accumulated[2].toInt() and 0xFF) shl 8) or
+                          (accumulated[3].toInt() and 0xFF)
+            AppLog.add("[VPN] 📦 Login packet length from header: $loginMsgLen, accumulated: ${accumulated.size}")
+        }
+
+        // Belum lengkap — tunggu fragment berikutnya
+        if (loginMsgLen > 0 && accumulated.size < loginMsgLen) {
+            AppLog.add("[VPN] 📦 Login accumulating: ${accumulated.size}/$loginMsgLen")
+            return null
+        }
+
+        // Lengkap — patch dan forward
+        loginPatched = true
+        val patched = patchLoginPacket(accumulated)
+
+        // Hex dump patched packet untuk verifikasi
+        val hexLen = minOf(patched.size, 128)
+        val hexStr = patched.take(hexLen).joinToString(" ") { "%02X".format(it) }
+        AppLog.add("[VPN] 🔧 HEX PATCHED login first ${hexLen}B: $hexStr")
+
+        return patched
     }
 
     private fun handleFin(pkt: ByteArray) {
