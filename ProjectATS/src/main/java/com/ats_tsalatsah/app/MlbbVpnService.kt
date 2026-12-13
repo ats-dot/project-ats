@@ -62,9 +62,6 @@ class MlbbVpnService : VpnService() {
 
         @Volatile var instance: MlbbVpnService? = null
 
-        // Session token captured from 924E opcode
-        @Volatile var capturedSessionToken: ByteArray? = null
-        @Volatile var capturedServerIp: String? = null
     }
 
     private var tunFd: ParcelFileDescriptor? = null
@@ -409,13 +406,7 @@ class MlbbVpnService : VpnService() {
                     writeToTun = ::writeToTun,
                     vpnService = this@MlbbVpnService,
                     onClosed = { sessions.remove(key) }
-                ).also { newSess ->
-                    newSess.onSessionToken = { token, ip ->
-                        capturedSessionToken = token
-                        capturedServerIp = ip
-                        AppLog.add("[VPN] 🔑 Token tersimpan dari $ip!")
-                    }
-                }
+                )
             }
 
             session.onPacket(buf, len)
@@ -639,79 +630,10 @@ class MlbbVpnService : VpnService() {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // Injection entry points
-    // ─────────────────────────────────────────────────────────────────────
-
-    fun inject(pkt: ByteArray): Boolean {
-        var injected = false
-        for (session in sessions.values) {
-            if (session.gamePortOnly && session.isEstablished()) {
-                if (session.inject(pkt)) {
-                    injected = true
-                    AppLog.add("[VPN] Packet dikirim ke server (${pkt.size} byte)")
-                    break
-                }
-            }
-        }
-        if (!injected) {
-            val gameSessions = sessions.values.count { it.gamePortOnly }
-            if (gameSessions == 0) {
-                AppLog.add("[VPN] Inject gagal: belum ada sesi port 10003")
-            } else {
-                AppLog.add("[VPN] Inject gagal: $gameSessions sesi game belum ESTABLISHED")
-            }
-        }
-        return injected
-    }
-
-    fun injectRaw(pkt: ByteArray): Boolean {
-        for (session in sessions.values) {
-            if (session.gamePortOnly && session.isEstablished()) {
-                if (session.injectRaw(pkt)) {
-                    AppLog.add("[VPN] Raw packet dikirim (${pkt.size}B)")
-                    return true
-                }
-            }
-        }
-        AppLog.add("[VPN] injectRaw gagal: tidak ada sesi game ESTABLISHED")
-        return false
-    }
-
-    fun waitForEstablishedGameSession(timeoutMs: Long = 8_000L): Boolean {
-        val deadline = System.currentTimeMillis() + timeoutMs
-        var waited = 0L
-        while (System.currentTimeMillis() < deadline) {
-            if (sessions.values.any { it.gamePortOnly && it.isEstablished() }) {
-                if (waited > 0) AppLog.add("[VPN] Sesi game ESTABLISHED setelah ${waited}ms")
-                return true
-            }
-            Thread.sleep(200)
-            waited += 200
-        }
-        AppLog.add("[VPN] waitForEstablished TIMEOUT ${timeoutMs}ms")
-        return false
-    }
-
     fun isRunning() = running.get()
 
     /** Snapshot of all unique connections seen so far */
     fun getSeenConnections(): Set<String> = HashSet(seenConnections)
-
-    fun getActiveGameSession(): MlbbTcpSession? =
-        sessions.values.firstOrNull { it.gamePortOnly && it.isEstablished() }
-
-    /**
-     * Cari sesi established yang serverIp-nya masuk ke subnet tertentu.
-     * @param subnet network address sebagai Int (misal 0x9E8CAA00 = 158.140.170.0)
-     * @param prefixLen panjang prefix CIDR (misal 24 → mask 0xFFFFFF00)
-     */
-    fun findSessionByServerSubnet(subnet: Int, prefixLen: Int): MlbbTcpSession? {
-        val mask = if (prefixLen <= 0) 0 else (-1 shl (32 - prefixLen))
-        return sessions.values.firstOrNull {
-            it.isEstablished() && (it.serverIp and mask) == (subnet and mask)
-        }
-    }
 
     // ─────────────────────────────────────────────────────────────────────
     // Helpers

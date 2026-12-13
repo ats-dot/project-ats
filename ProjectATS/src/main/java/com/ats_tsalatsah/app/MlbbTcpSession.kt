@@ -8,28 +8,26 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.util.UUID
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 /**
- * User-space TCP session for one MLBB → game-server connection.
+ * User-space TCP session — transparent proxy + hex dump logger.
  *
  * The VPN TUN loop hands raw IP/TCP packets here.  We:
- *   1. Run the TCP handshake with MLBB (forge SYN-ACK etc. via TUN writes).
- *   2. Maintain a real (protected) Socket to the actual game server.
- *   3. Bidirectionally proxy the byte streams.
- *   4. Track the MLBB application-level SEQ (byte[10]) so inject() uses
- *      the correct next value and patches the following real packet.
+ *   1. Run the TCP handshake with the app (forge SYN-ACK etc. via TUN writes).
+ *   2. Maintain a real (protected) Socket to the actual server.
+ *   3. Bidirectionally proxy the byte streams WITHOUT modification.
+ *   4. Log hex dumps of first packets for network analysis.
  */
 class MlbbTcpSession(
     val mlbbIp: Int,
     val mlbbPort: Int,
     val serverIp: Int,
     val serverPort: Int,
-    /** true → track MLBB appSeq & support inject(); false → plain TCP pass-through */
+    /** true → game/custom protocol port; false → TLS/other */
     val gamePortOnly: Boolean = true,
     private val writeToTun: (ByteArray) -> Unit,
     private val vpnService: VpnService,
@@ -37,75 +35,7 @@ class MlbbTcpSession(
 ) {
     companion object {
         private const val TAG = "MlbbSession"
-        private const val MAX_MLBB_PKT = 4096
         private const val MAX_SEGMENT = 1460   // MSS — max payload per TUN packet
-
-        // ─── Persistent fake device IDs — 1 set per app session ─────────
-        private val FAKE_UUID = UUID.randomUUID().toString()
-        private val FAKE_ADID = UUID.randomUUID().toString()
-
-        // Pattern: 36 chars UUID = 00000000-0000-0000-0000-000000000000
-        private val ZERO_UUID = "00000000-0000-0000-0000-000000000000"
-        private val ZERO_UUID_BYTES = ZERO_UUID.toByteArray(Charsets.US_ASCII)
-        private val FAKE_UUID_BYTES = FAKE_UUID.toByteArray(Charsets.US_ASCII)
-        private val FAKE_ADID_BYTES = FAKE_ADID.toByteArray(Charsets.US_ASCII)
-
-        init {
-            AppLog.add("[VPN] 🆔 Fake UUID: $FAKE_UUID")
-            AppLog.add("[VPN] 🆔 Fake ADID: $FAKE_ADID")
-        }
-
-        /**
-         * Patch login packet on port 30021:
-         * Replace zeroed UUIDs with random persistent ones.
-         *
-         * Login packet structure:
-         *   [4B length][2B proto=7000][1B type=01][...payload with ASCII UUIDs...]
-         *
-         * UUIDs appear as ASCII "00000000-0000-0000-0000-000000000000" (36 bytes).
-         * First occurrence = device UUID, inside gps_adid= block = advertising ID.
-         */
-        fun patchLoginPacket(data: ByteArray): ByteArray {
-            val str = String(data, Charsets.US_ASCII)
-
-            // Cari gps_adid= dulu untuk bedain UUID device vs ads ID
-            val adidPrefix = "gps_adid="
-            val adidIdx = str.indexOf(adidPrefix)
-
-            var patched = data.copyOf()
-            var replacements = 0
-
-            // Replace SEMUA zero UUID instances
-            var searchFrom = 0
-            while (true) {
-                val idx = indexOf(patched, ZERO_UUID_BYTES, searchFrom)
-                if (idx < 0) break
-
-                // Tentukan: ini gps_adid atau device UUID?
-                val isAdid = adidIdx >= 0 && idx > adidIdx && idx <= adidIdx + adidPrefix.length + 2
-                val replacement = if (isAdid) FAKE_ADID_BYTES else FAKE_UUID_BYTES
-
-                System.arraycopy(replacement, 0, patched, idx, 36)
-                replacements++
-                searchFrom = idx + 36
-            }
-
-            if (replacements > 0) {
-                AppLog.add("[VPN] 🔧 Login packet PATCHED: $replacements UUID(s) replaced")
-            }
-            return patched
-        }
-
-        /** Find needle in haystack starting from offset */
-        private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int = 0): Int {
-            outer@ for (i in from..haystack.size - needle.size) {
-                for (j in needle.indices) {
-                    if (haystack[i + j] != needle[j]) continue@outer
-                }
-                return i
-            }
-            return -1
-        }
     }
 
     // ─── TCP state machine ────────────────────────────────────────────────
@@ -117,12 +47,7 @@ class MlbbTcpSession(
     private var ourSeq  = (System.nanoTime() and 0xFFFFFFFFL)
     private var mlbbNextSeq = 0L
 
-    // ─── Application-level SEQ tracking ──────────────────────────────────
-
-    private val lastAppSeq = AtomicInteger(-1)
-    @Volatile private var pendingSeqBump = 0
-
-    // ─── Upstream socket to real game server ──────────────────────────────
+    // ─── Upstream socket to real server ─────────────────────────────────
 
     @Volatile private var serverSocket: Socket? = null
     @Volatile private var serverOut: OutputStream? = null
@@ -131,14 +56,8 @@ class MlbbTcpSession(
     @Volatile private var closed = false
     @Volatile private var connecting = false
 
-    // ─── Login packet accumulator (port 30021) ────────────────────────
-    private val loginBuf = java.io.ByteArrayOutputStream()
-    private var loginMsgLen = -1       // expected full message length from header
-    private var loginPatched = false   // sudah di-patch?
-
     // ─── Async write queue (decouple TUN read dari server write) ────────
     private val sendQueue = LinkedBlockingQueue<ByteArray>(512)
-    private val writeLock = Any()   // Sinkronisasi antara sendQueue writer dan inject()
 
     // ─── Diagnostic counters ────────────────────────────────────────────
     private val totalAppToServer = AtomicInteger(0)   // bytes app → server
@@ -150,18 +69,6 @@ class MlbbTcpSession(
     private var firstDataFromSrv = 0L
     private var highestSeqSeen   = -1L                // retransmission detection
     private var retransmitCount  = AtomicInteger(0)   // jumlah retransmit yang di-skip
-
-    // ─── Token capture / data intercept callbacks ─────────────────────────
-
-    /** Invoked once per session when 924E session token is captured. */
-    @Volatile var onSessionToken: ((token: ByteArray, serverIp: String) -> Unit)? = null
-
-    /** Invoked for every data chunk received from server on a game-port session. */
-    @Volatile var onServerData: ((data: ByteArray) -> Unit)? = null
-
-    // ─── Stream buffer untuk 924E detection ──────────────────────────────
-    private val srvBuf = java.io.ByteArrayOutputStream(32768)
-    @Volatile private var found924E = false
 
     // ─────────────────────────────────────────────────────────────────────
     // Public API
@@ -187,55 +94,6 @@ class MlbbTcpSession(
                 isFin(pkt) && (state == State.ESTABLISHED || state == State.SYN_RCVD)
                         -> handleFin(pkt)
             }
-        }
-    }
-
-    /**
-     * Inject a raw MLBB-protocol packet into the MLBB→Server direction.
-     * byte[10] (appSeq) is patched here with the correct next value.
-     */
-    fun inject(pkt: ByteArray): Boolean {
-        if (state != State.ESTABLISHED) return false
-        val out = serverOut ?: return false
-
-        val cur = lastAppSeq.get()
-        val next = if (cur < 0) 0x01 else (cur + 1) and 0xFF
-
-        val patched = pkt.copyOf()
-        patched[10] = next.toByte()
-
-        return try {
-            synchronized(writeLock) { out.write(patched) }
-            pendingSeqBump += 1
-            Log.i(TAG, "Injected ${patched.size}B appSeq=$next port=$mlbbPort")
-            true
-        } catch (e: IOException) {
-            Log.e(TAG, "inject write failed: $e")
-            close("inject IOException: $e")
-            false
-        }
-    }
-
-    /**
-     * Inject paket MLBB langsung tanpa patch appSeq byte[10].
-     * Pakai ini kalau seq sudah di-embed manual di body.
-     */
-    fun injectRaw(pkt: ByteArray): Boolean {
-        if (state != State.ESTABLISHED) return false
-        val out = serverOut ?: return false
-        return try {
-            synchronized(writeLock) { out.write(pkt) }
-            if (pkt.size >= 10 && pkt[8] == 0x02.toByte() && pkt[9] == 0x01.toByte()) {
-                pendingSeqBump += 1
-                Log.i(TAG, "injectRaw klaim-type ${pkt.size}B port=$mlbbPort (pendingBump=$pendingSeqBump)")
-            } else {
-                Log.i(TAG, "injectRaw non-klaim ${pkt.size}B port=$mlbbPort (pendingBump unchanged=$pendingSeqBump)")
-            }
-            true
-        } catch (e: IOException) {
-            Log.e(TAG, "injectRaw write failed: $e")
-            close("injectRaw IOException: $e")
-            false
         }
     }
 
@@ -368,75 +226,10 @@ class MlbbTcpSession(
             AppLog.add("[VPN] 📤 app→srv #$pktNum port=$mlbbPort ${payload.size}B (total=${totalBytes}B)")
         }
 
-        // Parse / optionally patch application-level SEQ, then forward
-        val patched = if (gamePortOnly) trackAndPatch(payload) else payload
-
-        // InjectionEngine: scan C→S packets (BBC Gift Receiver ID swap, template capture)
-        val afterEngine = if (gamePortOnly) {
-            InjectionEngine.processClientPacket(patched, patched.size)
-        } else {
-            patched
+        // Forward langsung tanpa modifikasi — transparent proxy
+        if (!sendQueue.offer(payload.copyOf())) {
+            AppLog.add("[VPN] ⚠️ Send queue full port=$mlbbPort — ${payload.size}B dropped")
         }
-
-        // ── Port 30021: accumulate + patch login packet ─────────────────
-        val forward = if (serverPort == 30021 && !loginPatched) {
-            accumulateAndPatchLogin(afterEngine)
-        } else {
-            afterEngine
-        }
-
-        if (forward != null) {
-            // Non-blocking: masukkan ke queue, writer thread yg kirim ke server
-            // Ini KRUSIAL — jangan pernah block TUN read loop dgn socket write
-            if (!sendQueue.offer(forward.copyOf())) {
-                AppLog.add("[VPN] ⚠️ Send queue full port=$mlbbPort — ${forward.size}B dropped")
-            }
-        }
-    }
-
-    // Accumulate login packet fragments on port 30021.
-    // Login packet format: 4B big-endian length + payload
-    // First fragment ~1036B, second ~105B, total ~1141B.
-    // Returns null while accumulating, patched bytes when complete.
-    private fun accumulateAndPatchLogin(data: ByteArray): ByteArray? {
-        // First data: cek apakah ini ADV protocol (byte[4..5] = 70 00)
-        // Kalo bukan (misal MLBB Beta pake Zstd), skip accumulator — langsung terusin
-        if (loginBuf.size() == 0 && data.size >= 6) {
-            if (data[4] != 0x70.toByte() || data[5] != 0x00.toByte()) {
-                loginPatched = true   // matikan accumulator untuk sesi ini
-                AppLog.add("[VPN] 📦 Port 30021 bukan format ADV (byte[4..5]=0x${"%02X".format(data[4])}${"%02X".format(data[5])}), passthrough")
-                return data
-            }
-        }
-
-        loginBuf.write(data)
-        val accumulated = loginBuf.toByteArray()
-
-        // Parse length dari header (first 4 bytes, big-endian)
-        if (loginMsgLen < 0 && accumulated.size >= 4) {
-            loginMsgLen = ((accumulated[0].toInt() and 0xFF) shl 24) or
-                          ((accumulated[1].toInt() and 0xFF) shl 16) or
-                          ((accumulated[2].toInt() and 0xFF) shl 8) or
-                          (accumulated[3].toInt() and 0xFF)
-            AppLog.add("[VPN] 📦 Login packet length from header: $loginMsgLen, accumulated: ${accumulated.size}")
-        }
-
-        // Belum lengkap — tunggu fragment berikutnya
-        if (loginMsgLen > 0 && accumulated.size < loginMsgLen) {
-            AppLog.add("[VPN] 📦 Login accumulating: ${accumulated.size}/$loginMsgLen")
-            return null
-        }
-
-        // Lengkap — patch dan forward
-        loginPatched = true
-        val patched = patchLoginPacket(accumulated)
-
-        // Hex dump patched packet untuk verifikasi
-        val hexLen = minOf(patched.size, 128)
-        val hexStr = patched.take(hexLen).joinToString(" ") { "%02X".format(it) }
-        AppLog.add("[VPN] 🔧 HEX PATCHED login first ${hexLen}B: $hexStr")
-
-        return patched
     }
 
     private fun handleFin(pkt: ByteArray) {
@@ -462,7 +255,7 @@ class MlbbTcpSession(
         try {
             while (!closed) {
                 val data = sendQueue.poll(200, TimeUnit.MILLISECONDS) ?: continue
-                synchronized(writeLock) { out.write(data) }
+                out.write(data)
             }
         } catch (e: IOException) {
             if (!closed) {
@@ -565,15 +358,6 @@ class MlbbTcpSession(
                     off += seg
                 }
 
-                if (gamePortOnly) onServerData?.invoke(data)
-                if (gamePortOnly) {
-                    try {
-                        InjectionEngine.processServerPacket(data, data.size)
-                    } catch (e: Exception) {
-                        AppLog.add("[VPN] ⚠️ processServerPacket err port=$mlbbPort (loop lanjut): ${e.message}")
-                    }
-                }
-                if (gamePortOnly) scanFor924E(data)
             }
         } catch (e: Exception) {
             if (!closed) {
@@ -583,99 +367,6 @@ class MlbbTcpSession(
         }
         close("serverReadLoop selesai port=$mlbbPort")
     }
-
-    /**
-     * Scan stream dari server untuk opcode 924E = 0x7000924E (session token delivery).
-     */
-    private fun scanFor924E(data: ByteArray) {
-        if (found924E) return
-        if (onSessionToken == null) return
-        srvBuf.write(data)
-        val buf = srvBuf.toByteArray()
-        if (buf.size < 12) return
-
-        val serverIpStr = IpTcpPacket.intToIp(serverIp)
-        var i = 4
-        while (i + 4 <= buf.size) {
-            if (buf[i].toInt() and 0xFF == 0x70 &&
-                buf[i+1].toInt() and 0xFF == 0x00 &&
-                buf[i+2].toInt() and 0xFF == 0x92 &&
-                buf[i+3].toInt() and 0xFF == 0x4e) {
-
-                val pktStart = i - 4
-                val pktLen = readInt32(buf, pktStart)
-                val bodyStart = i + 4
-                val pktEnd = pktStart + pktLen
-
-                if (pktEnd > buf.size) {
-                    AppLog.add("[VPN] 924E terdeteksi @ $serverIpStr, tunggu body")
-                    return
-                }
-
-                if (bodyStart + 3 > pktEnd) { i++; continue }
-                val tagByte = buf[bodyStart + 1].toInt() and 0xFF
-                val lenOffset = if ((tagByte and 0x80) != 0) bodyStart + 3 else bodyStart + 2
-                if (lenOffset >= pktEnd) { i++; continue }
-                val tokenLen = buf[lenOffset].toInt() and 0xFF
-                val tokenStart = lenOffset + 1
-                val tokenEnd = tokenStart + tokenLen
-
-                if (tokenEnd > pktEnd) {
-                    AppLog.add("[VPN] 924E body ada, token belum lengkap")
-                    return
-                }
-
-                val token = buf.copyOfRange(tokenStart, tokenEnd)
-                val tokenStr = String(token, Charsets.ISO_8859_1)
-                found924E = true
-                AppLog.add("[VPN] 🔑 924E token captured! len=$tokenLen dari $serverIpStr: $tokenStr")
-                onSessionToken?.invoke(token, serverIpStr)
-                srvBuf.reset()
-                return
-            }
-            i++
-        }
-
-        if (srvBuf.size() > 524_288) {
-            AppLog.add("[VPN] ⚠️ 512KB tanpa 924E — scan dihentikan")
-            found924E = true
-            srvBuf.reset()
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // MLBB appSeq tracking / injection-bump
-    // ─────────────────────────────────────────────────────────────────────
-
-    private fun trackAndPatch(payload: ByteArray): ByteArray {
-        if (payload.size < 14) return payload
-        if (payload[4].toUByte().toInt() != 0x70) return payload
-
-        val pktLen = readInt32(payload, 0)
-        if (pktLen < 14 || pktLen > MAX_MLBB_PKT) return payload
-
-        val bump = pendingSeqBump
-        if (bump > 0) {
-            val b8 = payload[8].toUByte().toInt()
-            val b9 = payload[9].toUByte().toInt()
-            if (b8 == 0x02 && b9 == 0x01) {
-                val curSeq = ((payload[10].toUByte().toInt() shl 8) or payload[11].toUByte().toInt())
-                val newSeq = (curSeq + bump) and 0xFFFF
-                payload[10] = ((newSeq shr 8) and 0xFF).toByte()
-                payload[11] = (newSeq and 0xFF).toByte()
-                pendingSeqBump = 0
-                Log.d(TAG, "klaim-type seq bumped 0x${"%04x".format(curSeq)} → 0x${"%04x".format(newSeq)} (+$bump)")
-            }
-        }
-        lastAppSeq.set(payload[10].toUByte().toInt())
-        // Notify InjectionEngine tentang seq 2-byte terbaru untuk crafting klaim paket
-        InjectionEngine.trackClientSeq(payload)
-        return payload
-    }
-
-    private fun readInt32(b: ByteArray, off: Int) =
-        (b[off].toUByte().toInt() shl 24) or (b[off+1].toUByte().toInt() shl 16) or
-        (b[off+2].toUByte().toInt() shl 8) or b[off+3].toUByte().toInt()
 
     // ─────────────────────────────────────────────────────────────────────
     // ACK / RST helpers

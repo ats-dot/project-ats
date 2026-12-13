@@ -70,12 +70,9 @@ class MainActivity : Activity() {
 
     private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 
-    // ─── VPN tes jaringan ────────────────────────────────────────────────
+    // ─── VPN penangkapan jaringan ──────────────────────────────────────
     private val RC_VPN = 9901
-    private val RC_VPN_CABANG = 9902
     @Volatile private var vpnTestRunning = false
-    private var pendingCabangStart = false
-    private var pendingCabangPkg: String? = null
     @Volatile private var vpnTestDone = 0
     @Volatile private var vpnTestTotal = 0
 
@@ -1810,7 +1807,7 @@ class MainActivity : Activity() {
     }
 
     private fun onMemPlay() {
-        // Kalau VPN tes sedang jalan, stop
+        // Kalau capture sedang jalan, stop
         if (vpnTestRunning) {
             stopVpnTest("Dihentikan manual")
             return
@@ -1820,7 +1817,7 @@ class MainActivity : Activity() {
             return
         }
         // Minta izin VPN dulu kalau belum
-        val vpnIntent = VpnInjectorManager.prepareVpn(this)
+        val vpnIntent = android.net.VpnService.prepare(this)
         if (vpnIntent != null) {
             startActivityForResult(vpnIntent, RC_VPN)
             return
@@ -1838,16 +1835,6 @@ class MainActivity : Activity() {
             } else {
                 toast("Izin VPN ditolak")
             }
-        } else if (requestCode == RC_VPN_CABANG) {
-            pendingCabangStart = false
-            if (resultCode == RESULT_OK) {
-                VpnInjectorManager.startVpn(this, pendingCabangPkg)
-                pendingCabangPkg = null
-                doStart()
-            } else {
-                pendingCabangPkg = null
-                toast("Izin VPN ditolak")
-            }
         }
     }
 
@@ -1859,7 +1846,7 @@ class MainActivity : Activity() {
         vpnTestTotal = count
         if (::memRemote.isInitialized) memRemote.setRun(true, 0, count)
         AppLog.clear()
-        AppLog.add("[Net] Tes jaringan dimulai — $count putaran, jeda ${d1}ms")
+        AppLog.add("[Net] Penangkapan jaringan dimulai — $count putaran, jeda ${d1}ms")
 
         // Info jaringan lengkap
         AppLog.add("[Net] ─── Info Jaringan ───")
@@ -1887,17 +1874,21 @@ class MainActivity : Activity() {
             if (::memRemote.isInitialized) memRemote.setRun(false, 0, 0)
             return
         }
-        VpnInjectorManager.startVpn(this, targetPkg)
+        // Start VPN capture service langsung
+        val vpnSvcIntent = Intent(this, MlbbVpnService::class.java)
+        vpnSvcIntent.putExtra(MlbbVpnService.EXTRA_TARGET_PKG, targetPkg)
+        startService(vpnSvcIntent)
 
         Thread {
             try {
                 // Tunggu VPN siap (max 8 detik)
                 var waited = 0
-                while (!VpnInjectorManager.isRunning() && waited < 8000) {
+                val svc = { MlbbVpnService.instance }
+                while (svc()?.isRunning() != true && waited < 8000) {
                     Thread.sleep(200)
                     waited += 200
                 }
-                if (!VpnInjectorManager.isRunning()) {
+                if (svc()?.isRunning() != true) {
                     AppLog.add("[Net] VPN gagal dimulai setelah ${waited}ms")
                     finishVpnTest()
                     return@Thread
@@ -1922,18 +1913,12 @@ class MainActivity : Activity() {
                         elapsed += stepMs
                     }
 
-                    // Catat status sesi setelah jeda
-                    val ip = VpnInjectorManager.capturedServerIp()
-                    val token = VpnInjectorManager.capturedToken()
-                    if (ip != null) AppLog.add("[Net] Server MLBB: $ip")
-                    if (token != null) AppLog.add("[Net] Token: ${token.size} bytes")
-
-                    // Deteksi koneksi server (semua port, bukan cuma MLBB)
-                    val serverConns = VpnInjectorManager.serverConnections()
+                    // Deteksi koneksi server (semua port)
+                    val serverConns = svc()?.getSeenConnections() ?: emptySet()
                     if (serverConns.isNotEmpty()) {
-                        AppLog.add("[Net] ${serverConns.size} koneksi server terdeteksi:")
+                        AppLog.add("[Net] ${serverConns.size} koneksi terdeteksi:")
                         serverConns.forEach { AppLog.add("[Net]   $it") }
-                    } else if (ip == null) {
+                    } else {
                         AppLog.add("[Net] Belum ada koneksi server terdeteksi")
                     }
                 }
@@ -2070,7 +2055,10 @@ class MainActivity : Activity() {
     }
 
     private fun finishVpnTest() {
-        VpnInjectorManager.stopVpn(this@MainActivity)
+        // Stop VPN capture
+        MlbbVpnService.instance?.let {
+            it.stopSelf()
+        }
         vpnTestRunning = false
         val report = AppLog.text()
         // Simpan laporan ke Download/project ats/
@@ -2090,7 +2078,7 @@ class MainActivity : Activity() {
             val cr = contentResolver
             val ts = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
                 .format(java.util.Date())
-            val name = "tes_jaringan_$ts.txt"
+            val name = "capture_$ts.txt"
             val cv = ContentValues()
             cv.put(MediaStore.Downloads.DISPLAY_NAME, name)
             cv.put(MediaStore.Downloads.MIME_TYPE, "text/plain")
@@ -2153,7 +2141,7 @@ class MainActivity : Activity() {
     // Hasil cek batas aplikasi latar (satu kali, dari RunnerService)
     private fun showMemReport(rep: String) {
         if (isFinishing) return
-        Dlg(this, pal).title("Hasil tes jaringan").message(rep + "\n\nLaporan disimpan di Download/project ats/").positive("OK").show()
+        Dlg(this, pal).title("Hasil penangkapan jaringan").message(rep + "\n\nLaporan disimpan di Download/project ats/").positive("OK").show()
     }
 
     // Uji SATU geseran dengan angka "Geser uji": jeda 5 detik, lalu satu geseran, dan hasilnya berapa baris yang bergeser
@@ -2918,16 +2906,6 @@ class MainActivity : Activity() {
             alert("Centang aplikasi dulu di tab Apps.")
             return
         }
-        // Minta izin VPN dulu kalau belum
-        val vpnIntent = VpnInjectorManager.prepareVpn(this)
-        if (vpnIntent != null) {
-            pendingCabangStart = true
-            pendingCabangPkg = p.firstOrNull()
-            startActivityForResult(vpnIntent, RC_VPN_CABANG)
-            return
-        }
-        // VPN langsung nyala — target app pertama yang dicentang
-        VpnInjectorManager.startVpn(this, p.firstOrNull())
         saveSet()
         val i = Intent(this, RunnerService::class.java)
         i.putExtra("pkgs", p.toTypedArray())
@@ -3034,8 +3012,6 @@ class MainActivity : Activity() {
             startService(i)
         } catch (e: Exception) {
         }
-        // Matikan VPN juga
-        VpnInjectorManager.stopVpn(this)
     }
 
     // =====================================================================
@@ -3942,7 +3918,7 @@ class MainActivity : Activity() {
         // Remote saat berjalan: putaran 1 = server didapat dari target, sesudahnya = langkah selesai dari total
         val ph = RunnerService.phase
         val late = ph.startsWith("Putaran 2") || ph.startsWith("Kaitkan") || ph.startsWith("Aturan")
-        // Tes jaringan sekarang pakai VPN sendiri, bukan RunnerService
+        // Penangkapan jaringan pakai VPN sendiri, bukan RunnerService
         val memRun = vpnTestRunning
         if (::remote.isInitialized) remote.setRun(
             run && !memRun,
