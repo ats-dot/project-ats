@@ -283,6 +283,13 @@ class MlbbTcpSession(
         if (firstDataFromApp == 0L) {
             firstDataFromApp = System.currentTimeMillis()
             AppLog.add("[VPN] 📤 First data app→srv port=$mlbbPort ${payload.size}B")
+
+            // Hex dump first app→server data pada game ports
+            if (serverPort != 443 && serverPort != 853) {
+                val hexLen = minOf(payload.size, 128)
+                val hexStr = payload.take(hexLen).joinToString(" ") { "%02X".format(it) }
+                AppLog.add("[VPN] 🔬 HEX app→srv port=$mlbbPort first ${hexLen}B: $hexStr")
+            }
         }
         if (pktNum <= 10 || pktNum % 25 == 0) {
             AppLog.add("[VPN] 📤 app→srv #$pktNum port=$mlbbPort ${payload.size}B (total=${totalBytes}B)")
@@ -366,6 +373,46 @@ class MlbbTcpSession(
                     firstDataFromSrv = System.currentTimeMillis()
                     val sinceConnect = firstDataFromSrv - connectStartMs
                     AppLog.add("[VPN] 📥 First response srv→app port=$mlbbPort ${n}B (${sinceConnect}ms after connect)")
+
+                    // ── Hex dump first response — krusial untuk diagnosis ──
+                    val hexLen = minOf(n, 128) // max 128 byte pertama
+                    val hexStr = data.take(hexLen).joinToString(" ") { "%02X".format(it) }
+                    AppLog.add("[VPN] 🔬 HEX port=$mlbbPort first ${hexLen}B: $hexStr")
+
+                    // TLS alert detection
+                    if (n >= 7 && data[0] == 0x15.toByte()) {
+                        val tlsLevel = if (data[5] == 1.toByte()) "warning" else "fatal"
+                        val tlsDesc = data[6].toInt() and 0xFF
+                        val descName = when (tlsDesc) {
+                            0  -> "close_notify"
+                            10 -> "unexpected_message"
+                            20 -> "bad_record_mac"
+                            40 -> "handshake_failure"
+                            42 -> "bad_certificate"
+                            43 -> "unsupported_certificate"
+                            44 -> "certificate_revoked"
+                            45 -> "certificate_expired"
+                            46 -> "certificate_unknown"
+                            47 -> "illegal_parameter"
+                            48 -> "unknown_ca"
+                            49 -> "access_denied"
+                            50 -> "decode_error"
+                            51 -> "decrypt_error"
+                            70 -> "protocol_version"
+                            71 -> "insufficient_security"
+                            80 -> "internal_error"
+                            86 -> "inappropriate_fallback"
+                            90 -> "user_canceled"
+                            109 -> "missing_extension"
+                            112 -> "unrecognized_name"
+                            else -> "code_$tlsDesc"
+                        }
+                        AppLog.add("[VPN] 🚨 TLS ALERT port=$mlbbPort level=$tlsLevel desc=$descName ($tlsDesc)")
+                    }
+                    // Custom protocol / non-TLS detection
+                    else if (n >= 2 && data[0] != 0x16.toByte() && serverPort != 443 && serverPort != 853) {
+                        AppLog.add("[VPN] 📋 Non-TLS response port=$mlbbPort byte[0]=0x${"%02X".format(data[0])} byte[1]=0x${"%02X".format(data[1])} (custom protocol?)")
+                    }
                 }
                 if (pktNum <= 10 || pktNum % 25 == 0) {
                     AppLog.add("[VPN] 📥 srv→app #$pktNum port=$mlbbPort ${n}B (total=${totalBytes}B)")
